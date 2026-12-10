@@ -37,11 +37,72 @@
   const ENHANCED_CROP_MAX_WIDTH_RATIO = 0.9;
   const ENHANCED_CROP_MIN_HEIGHT_RATIO = 0.3;
   const ENHANCED_CROP_MAX_HEIGHT_RATIO = 0.5;
-  const ENHANCED_MAX_CANVAS_EDGE = 4096;
-  // ZXing 補助エンジン（傾き耐性用・回転補正パス）のパラメータ
+  // 適応的負荷削減（load shedding）プロファイル
+  // サイクルが 150ms 予算を超過し続けると段階的に負荷を下げ、余裕が戻ると段階的に回復する
+  const LOAD_SHEDDING_PROFILES = [
+    {
+      level: 0,
+      label: "normal",
+      enhancedMaxEdge: 2048,
+      enhancedMaxPixels: 1600000,
+      enhancedScaleMultiplier: 1.0,
+      enhancedQuality: "high",
+      fullFrameEvery: 4,
+      zxingEvery: 2,
+      zxingWhenBdHitEvery: 6,
+      zxingMaxLongEdge: 1280,
+    },
+    {
+      level: 1,
+      label: "light",
+      enhancedMaxEdge: 1600,
+      enhancedMaxPixels: 1100000,
+      enhancedScaleMultiplier: 0.85,
+      enhancedQuality: "medium",
+      fullFrameEvery: 5,
+      zxingEvery: 4,
+      zxingWhenBdHitEvery: 0,
+      zxingMaxLongEdge: 1024,
+    },
+    {
+      level: 2,
+      label: "medium",
+      enhancedMaxEdge: 1280,
+      enhancedMaxPixels: 750000,
+      enhancedScaleMultiplier: 0.7,
+      enhancedQuality: "medium",
+      fullFrameEvery: 0,
+      zxingEvery: 6,
+      zxingWhenBdHitEvery: 0,
+      zxingMaxLongEdge: 960,
+    },
+    {
+      level: 3,
+      label: "heavy",
+      enhancedMaxEdge: 960,
+      enhancedMaxPixels: 480000,
+      enhancedScaleMultiplier: 0.55,
+      enhancedQuality: "low",
+      fullFrameEvery: 0,
+      zxingEvery: 10,
+      zxingWhenBdHitEvery: 0,
+      zxingMaxLongEdge: 800,
+    },
+  ];
+  const LOAD_SYNC_BUDGET_MS = 45;
+  const LOAD_ESCALATE_STREAK = 3;
+  const LOAD_SEVERE_ESCALATE_STREAK = 2;
+  const LOAD_RECOVER_STREAK = 12;
+  const LOAD_ESCALATE_COOLDOWN_CYCLES = 4;
+  const LOAD_RECOVER_COOLDOWN_CYCLES = 6;
+  // トーチ・ズーム・モード切替直後の優先応答ウィンドウ（非必須パスを一時抑制）
+  const USER_CONTROL_PRIORITY_MS = 260;
+  // ZXing 補助エンジン（Web Worker・傾き耐性用回転補正パス）のパラメータ
+  const ZXING_WORKER_URL = "./vendor/zxing-worker.js?v=6";
   const ZXING_ROTATION_ANGLES = [0, 10, -10, 20, -20];
-  const ZXING_MAX_LONG_EDGE = 1600;
-  const ZXING_ROTATE_BG_COLOR = "#808080";
+  const ZXING_WORKER_TIMEOUT_MS = 6000;
+  const ZXING_RESULT_MAX_AGE_MS = 1200;
+  const ZXING_BD_SNAPSHOT_TTL_MS = 380;
   const SCAN_STATS_DEBUG_LOG_EVERY = 20;
 
   const SCAN_MODES = {
@@ -147,6 +208,7 @@
   let cameraUiState = "idle";
   let selectedCameraId = "";
   let scanMode = SCAN_MODES.SHUTTER;
+  let scanModeVersion = 0;
   let scanSessionId = 0;
 
   // ネイティブ BarcodeDetector バックエンド状態
@@ -158,23 +220,40 @@
   let nativeEnhancedCanvas = null;
   let nativeEnhancedCtx = null;
   let nativeUseCanvasSource = false;
+  let nativeImageBitmapSupport = "unknown"; // "unknown" | "supported" | "unsupported"
+  let nativeImageBitmapErrors = 0;
   let nativeDetectTimer = null;
   let nativeDetectInFlight = false;
   let nativeConsecutiveErrors = 0;
   let nativeHasSucceeded = false;
   let nativeCycleIndex = 0;
   let nativeLastStepStartMs = 0;
+  let lastNativeBdSnapshot = null;
+  let lastUserControlPerfMs = 0;
 
-  // ZXing 補助エンジン状態（傾き耐性用・オプショナル）
-  let zxingInitialized = false;
+  // 適応的負荷削減（load shedding）状態
+  let loadSheddingLevel = 0;
+  let loadCycleEmaMs = 0;
+  let loadSyncEmaMs = 0;
+  let loadOverBudgetStreak = 0;
+  let loadUnderBudgetStreak = 0;
+  let loadCooldownCycles = 0;
+  let loadEscalationCount = 0;
+  let loadRecoveryCount = 0;
+
+  // ZXing 補助エンジン状態（Web Worker・単一インスタンス再利用・オプショナル）
+  let zxingWorker = null;
+  let zxingWorkerState = "idle"; // "idle" | "initializing" | "ready" | "disabled"
   let zxingAvailable = false;
-  let zxingReader = null;
-  let zxingHints = null;
+  let zxingDisabledReason = null;
+  let zxingWorkerBusy = false;
+  let zxingWorkerRequestSeq = 0;
+  let zxingInFlightMeta = null;
+  let zxingWatchdogTimer = null;
+  let zxingConsecutiveErrors = 0;
+  let zxingLastDispatchCycle = -999;
   let zxingScaledCanvas = null;
   let zxingScaledCtx = null;
-  let zxingRotateCanvas = null;
-  let zxingRotateCtx = null;
-  let zxingGrayBuffer = null;
 
   // 内部パフォーマンス統計（window.__barcodeScanStats で参照可能）
   let scanStats = null;
@@ -1406,6 +1485,8 @@
     }
 
     scanMode = normalized;
+    scanModeVersion += 1;
+    markUserControlActivity();
     if (shouldPersist) {
       saveScanMode(scanMode);
     }
@@ -2140,6 +2221,7 @@
     }
 
     const nextState = !torchEnabled;
+    markUserControlActivity();
     torchBusy = true;
     updateTorchUi();
 
@@ -2369,6 +2451,7 @@
     ) {
       return;
     }
+    markUserControlActivity();
     zoomValue = target;
     updateZoomUi();
     zoomPendingValue = target;
@@ -2440,6 +2523,21 @@
     });
   }
 
+  function releaseNativeCanvasBuffers() {
+    if (nativeEnhancedCanvas) {
+      nativeEnhancedCanvas.width = 0;
+      nativeEnhancedCanvas.height = 0;
+    }
+    if (nativeOffscreenCanvas) {
+      nativeOffscreenCanvas.width = 0;
+      nativeOffscreenCanvas.height = 0;
+    }
+    if (zxingScaledCanvas) {
+      zxingScaledCanvas.width = 0;
+      zxingScaledCanvas.height = 0;
+    }
+  }
+
   function stopNativeStreamResources() {
     if (nativeDetectTimer !== null) {
       clearTimeout(nativeDetectTimer);
@@ -2452,29 +2550,24 @@
     nativeUseCanvasSource = false;
     nativeCycleIndex = 0;
     nativeLastStepStartMs = 0;
+    lastNativeBdSnapshot = null;
+    zxingLastDispatchCycle = -999;
+    resetLoadSheddingState();
+    // 単一 Worker は再利用し、回転角ヒントのみリセットする（進行中リクエストは sessionId 不一致で破棄）
+    if (zxingWorker && zxingWorkerState === "ready") {
+      try {
+        zxingWorker.postMessage({ type: "reset" });
+      } catch (_ignore) {
+        // 無視
+      }
+    }
     turnOffTorchBestEffort();
     resetTorchState();
     resetZoomState();
     disconnectVideoResizeObserver();
 
     if (!wasInFlight) {
-      if (nativeEnhancedCanvas) {
-        nativeEnhancedCanvas.width = 0;
-        nativeEnhancedCanvas.height = 0;
-      }
-      if (nativeOffscreenCanvas) {
-        nativeOffscreenCanvas.width = 0;
-        nativeOffscreenCanvas.height = 0;
-      }
-      if (zxingScaledCanvas) {
-        zxingScaledCanvas.width = 0;
-        zxingScaledCanvas.height = 0;
-      }
-      if (zxingRotateCanvas) {
-        zxingRotateCanvas.width = 0;
-        zxingRotateCanvas.height = 0;
-      }
-      zxingGrayBuffer = null;
+      releaseNativeCanvasBuffers();
     }
 
     if (nativeVideoElement) {
@@ -2515,7 +2608,7 @@
       metrics = syncOverlayLayout();
     }
     if (!metrics || !metrics.videoMetrics || !metrics.targetBox) {
-      return;
+      return { winner: null, hasInZoneHit: false, hasCrosshairHit: false };
     }
 
     const nowMs = Date.now();
@@ -2674,7 +2767,11 @@
       if (scanMode === SCAN_MODES.AUTO) {
         registerCode(winner.code, winner.format, "camera");
       }
-      return;
+      return {
+        winner: winner,
+        hasInZoneHit: true,
+        hasCrosshairHit: Boolean(winner.crosshairHit),
+      };
     }
 
     // 直前まで赤枠対象だったコードが枠外へ移動したことが確認できた場合は即座に解除する
@@ -2693,13 +2790,144 @@
 
     renderOverlay();
     updateShutterUi();
+    return {
+      winner: null,
+      hasInZoneHit: false,
+      hasCrosshairHit: false,
+    };
   }
 
-  function computeEnhancedCropRect(sourceW, sourceH, metrics) {
+  function markUserControlActivity() {
+    lastUserControlPerfMs = getNowPerfMs();
+  }
+
+  function getCurrentLoadProfile() {
+    const idx = Math.max(
+      0,
+      Math.min(LOAD_SHEDDING_PROFILES.length - 1, loadSheddingLevel)
+    );
+    return LOAD_SHEDDING_PROFILES[idx];
+  }
+
+  function syncLoadSheddingStats() {
+    if (!scanStats) {
+      return;
+    }
+    const profile = getCurrentLoadProfile();
+    scanStats.loadShedding = {
+      level: profile.level,
+      label: profile.label,
+      cycleEmaMs: roundStatMs(loadCycleEmaMs),
+      syncEmaMs: roundStatMs(loadSyncEmaMs),
+      overBudgetStreak: loadOverBudgetStreak,
+      underBudgetStreak: loadUnderBudgetStreak,
+      escalations: loadEscalationCount,
+      recoveries: loadRecoveryCount,
+      enhancedMaxEdge: profile.enhancedMaxEdge,
+      enhancedMaxPixels: profile.enhancedMaxPixels,
+      fullFrameEvery: profile.fullFrameEvery,
+      zxingEvery: profile.zxingEvery,
+      zxingMaxLongEdge: profile.zxingMaxLongEdge,
+    };
+  }
+
+  function resetLoadSheddingState() {
+    loadSheddingLevel = 0;
+    loadCycleEmaMs = 0;
+    loadSyncEmaMs = 0;
+    loadOverBudgetStreak = 0;
+    loadUnderBudgetStreak = 0;
+    loadCooldownCycles = 0;
+    loadEscalationCount = 0;
+    loadRecoveryCount = 0;
+    syncLoadSheddingStats();
+  }
+
+  function updateLoadSheddingState(cycleElapsedMs, syncWorkMs) {
+    if (!Number.isFinite(cycleElapsedMs) || cycleElapsedMs < 0) {
+      return;
+    }
+    const safeSyncMs =
+      Number.isFinite(syncWorkMs) && syncWorkMs >= 0 ? syncWorkMs : 0;
+
+    loadCycleEmaMs =
+      loadCycleEmaMs === 0
+        ? cycleElapsedMs
+        : loadCycleEmaMs * 0.7 + cycleElapsedMs * 0.3;
+    loadSyncEmaMs =
+      loadSyncEmaMs === 0
+        ? safeSyncMs
+        : loadSyncEmaMs * 0.7 + safeSyncMs * 0.3;
+
+    const isOverBudget =
+      cycleElapsedMs > NATIVE_DETECT_CYCLE_MS ||
+      safeSyncMs > LOAD_SYNC_BUDGET_MS;
+    const isSevereOverBudget =
+      cycleElapsedMs > NATIVE_DETECT_CYCLE_MS * 1.75 ||
+      safeSyncMs > LOAD_SYNC_BUDGET_MS * 1.8;
+    const hasHeadroom =
+      cycleElapsedMs < NATIVE_DETECT_CYCLE_MS * 0.65 &&
+      safeSyncMs < LOAD_SYNC_BUDGET_MS * 0.55 &&
+      loadCycleEmaMs < NATIVE_DETECT_CYCLE_MS * 0.75;
+
+    if (isOverBudget) {
+      loadOverBudgetStreak += 1;
+      loadUnderBudgetStreak = 0;
+      if (
+        loadCooldownCycles <= 0 &&
+        loadSheddingLevel < LOAD_SHEDDING_PROFILES.length - 1 &&
+        (loadOverBudgetStreak >= LOAD_ESCALATE_STREAK ||
+          (isSevereOverBudget &&
+            loadOverBudgetStreak >= LOAD_SEVERE_ESCALATE_STREAK))
+      ) {
+        loadSheddingLevel += 1;
+        loadOverBudgetStreak = 0;
+        loadCooldownCycles = LOAD_ESCALATE_COOLDOWN_CYCLES;
+        loadEscalationCount += 1;
+      }
+    } else if (hasHeadroom) {
+      loadOverBudgetStreak = 0;
+      if (loadSheddingLevel > 0) {
+        loadUnderBudgetStreak += 1;
+        if (
+          loadCooldownCycles <= 0 &&
+          loadUnderBudgetStreak >= LOAD_RECOVER_STREAK
+        ) {
+          loadSheddingLevel -= 1;
+          loadUnderBudgetStreak = 0;
+          loadCooldownCycles = LOAD_RECOVER_COOLDOWN_CYCLES;
+          loadRecoveryCount += 1;
+        }
+      }
+    } else {
+      // 中立帯: 単発スパイクでの誤発動を防ぎつつ、早すぎる回復も抑える
+      loadOverBudgetStreak = 0;
+      loadUnderBudgetStreak = Math.max(0, loadUnderBudgetStreak - 1);
+    }
+
+    if (loadCooldownCycles > 0) {
+      loadCooldownCycles -= 1;
+    }
+
+    syncLoadSheddingStats();
+  }
+
+  function closeImageBitmapSafe(bitmap) {
+    if (bitmap && typeof bitmap.close === "function") {
+      try {
+        bitmap.close();
+      } catch (_err) {
+        // 既にクローズ済み等の例外は無視
+      }
+    }
+  }
+
+  function computeEnhancedCropRect(sourceW, sourceH, metrics, loadProfile) {
     if (sourceW <= 0 || sourceH <= 0) {
       return null;
     }
 
+    const profile = loadProfile || getCurrentLoadProfile();
     let centerX = sourceW / 2;
     let centerY = sourceH / 2;
     let tbVideoW = sourceW * 0.64;
@@ -2743,18 +2971,29 @@
     const sx = Math.max(0, Math.min(sourceW - sw, Math.round(centerX - sw / 2)));
     const sy = Math.max(0, Math.min(sourceH - sh, Math.round(centerY - sh / 2)));
 
-    // 低解像度時は強め（3倍）、中解像度は2.5倍、高解像度時は2倍へ拡大（GPUテクスチャ上限4096px内）
-    let targetScale = 2.5;
+    // 低解像度時は強め（3倍）、中解像度は2.5倍、高解像度時は2倍を目標としつつ、
+    // 長辺上限と総ピクセル上限（縦持ち高解像度での過大化防止）および負荷レベルで適正サイズに収める
+    let baseTargetScale = 2.5;
     if (sw <= 640) {
-      targetScale = 3.0;
+      baseTargetScale = 3.0;
     } else if (sw > 1000) {
-      targetScale = 2.0;
+      baseTargetScale = 2.0;
     }
-    const maxAllowedScale = Math.min(
-      ENHANCED_MAX_CANVAS_EDGE / sw,
-      ENHANCED_MAX_CANVAS_EDGE / sh
+    const desiredScale = Math.max(
+      0.5,
+      baseTargetScale * profile.enhancedScaleMultiplier
     );
-    const scale = Math.max(1, Math.min(targetScale, maxAllowedScale));
+    const maxEdgeScale = Math.min(
+      profile.enhancedMaxEdge / sw,
+      profile.enhancedMaxEdge / sh
+    );
+    const maxPixelScale = Math.sqrt(
+      profile.enhancedMaxPixels / Math.max(1, sw * sh)
+    );
+    const scale = Math.max(
+      0.25,
+      Math.min(desiredScale, maxEdgeScale, maxPixelScale)
+    );
     const dstW = Math.max(1, Math.round(sw * scale));
     const dstH = Math.max(1, Math.round(sh * scale));
 
@@ -2770,10 +3009,9 @@
     };
   }
 
-  function drawEnhancedCropToCanvas(sourceElement, sourceW, sourceH, metrics) {
-    const cropInfo = computeEnhancedCropRect(sourceW, sourceH, metrics);
-    if (!cropInfo) {
-      return null;
+  function drawEnhancedCropToCanvas(sourceElement, cropInfo, smoothingQuality) {
+    if (!sourceElement || !cropInfo) {
+      return false;
     }
 
     if (!nativeEnhancedCanvas) {
@@ -2781,7 +3019,7 @@
       nativeEnhancedCtx = nativeEnhancedCanvas.getContext("2d");
     }
     if (!nativeEnhancedCtx) {
-      return null;
+      return false;
     }
 
     if (
@@ -2795,7 +3033,7 @@
     // キャンバスリサイズ時にコンテキスト状態がリセットされるため毎回設定する
     nativeEnhancedCtx.imageSmoothingEnabled = true;
     if ("imageSmoothingQuality" in nativeEnhancedCtx) {
-      nativeEnhancedCtx.imageSmoothingQuality = "high";
+      nativeEnhancedCtx.imageSmoothingQuality = smoothingQuality || "high";
     }
 
     nativeEnhancedCtx.drawImage(
@@ -2810,7 +3048,91 @@
       cropInfo.dstH
     );
 
-    return cropInfo;
+    return true;
+  }
+
+  async function prepareEnhancedCrop(
+    sourceElement,
+    sourceW,
+    sourceH,
+    metrics,
+    loadProfile
+  ) {
+    const profile = loadProfile || getCurrentLoadProfile();
+    const cropInfo = computeEnhancedCropRect(sourceW, sourceH, metrics, profile);
+    if (!cropInfo) {
+      return null;
+    }
+
+    // 対応環境では createImageBitmap の resize オプションでクロップ＋スケールを非同期/GPU 化する
+    if (
+      typeof window.createImageBitmap === "function" &&
+      nativeImageBitmapSupport !== "unsupported"
+    ) {
+      const t0 = getNowPerfMs();
+      let bitmap = null;
+      try {
+        bitmap = await window.createImageBitmap(
+          sourceElement,
+          cropInfo.sx,
+          cropInfo.sy,
+          cropInfo.sw,
+          cropInfo.sh,
+          {
+            resizeWidth: cropInfo.dstW,
+            resizeHeight: cropInfo.dstH,
+            resizeQuality: profile.enhancedQuality,
+          }
+        );
+        if (
+          bitmap &&
+          bitmap.width === cropInfo.dstW &&
+          bitmap.height === cropInfo.dstH
+        ) {
+          return {
+            input: bitmap,
+            isBitmap: true,
+            cropInfo: cropInfo,
+            prepMs: getNowPerfMs() - t0,
+            syncMs: 0,
+          };
+        }
+        // resizeWidth/resizeHeight オプションが無視された環境では従来キャンバス方式へ切替
+        closeImageBitmapSafe(bitmap);
+        bitmap = null;
+        nativeImageBitmapSupport = "unsupported";
+      } catch (_bitmapErr) {
+        closeImageBitmapSafe(bitmap);
+        if (nativeImageBitmapSupport === "unknown") {
+          nativeImageBitmapSupport = "unsupported";
+        } else {
+          nativeImageBitmapErrors += 1;
+          if (nativeImageBitmapErrors >= 3) {
+            nativeImageBitmapSupport = "unsupported";
+          }
+        }
+      }
+    }
+
+    // フォールバック: 再利用キャンバスへクロップ＋スケール描画
+    const tSync0 = getNowPerfMs();
+    const ok = drawEnhancedCropToCanvas(
+      sourceElement,
+      cropInfo,
+      profile.enhancedQuality
+    );
+    const syncMs = getNowPerfMs() - tSync0;
+    if (!ok || !nativeEnhancedCanvas) {
+      return null;
+    }
+
+    return {
+      input: nativeEnhancedCanvas,
+      isBitmap: false,
+      cropInfo: cropInfo,
+      prepMs: syncMs,
+      syncMs: syncMs,
+    };
   }
 
   function inverseTransformBarcodeFromCrop(barcode, cropInfo) {
@@ -2918,13 +3240,23 @@
       targetCycleMs: NATIVE_DETECT_CYCLE_MS,
       minDelayMs: NATIVE_DETECT_MIN_DELAY_MS,
       cycleCount: 0,
+      imageBitmapMode: nativeImageBitmapSupport,
       zxingAvailable: zxingAvailable,
+      zxingState: zxingWorkerState,
+      zxingDisabledReason: zxingDisabledReason,
+      zxingDispatches: 0,
+      zxingDroppedBusy: 0,
       zxingHits: 0,
       zxingHitAngles: hitAngles,
+      loadShedding: null,
       passes: {
         enhanced: createPassStat(),
+        enhancedPrep: createPassStat(),
         fullFrame: createPassStat(),
+        zxingPrep: createPassStat(),
         zxing: createPassStat(),
+        zxingRoundTrip: createPassStat(),
+        syncWork: createPassStat(),
         cycle: createPassStat(),
         interval: createPassStat(),
       },
@@ -2934,6 +3266,7 @@
         ranFullFrame: false,
         ranZxing: false,
         zxingMatchedAngle: null,
+        loadLevel: loadSheddingLevel,
         counts: {
           enhanced: 0,
           fullFrame: 0,
@@ -2942,113 +3275,65 @@
         },
       },
     };
+    syncLoadSheddingStats();
     window.__barcodeScanStats = scanStats;
   }
 
   // ---------------------------------------------------------------------------
-  // ZXing 補助エンジン（傾き耐性用・回転補正パス）
+  // ZXing 補助エンジン（Web Worker・単一インスタンス再利用・傾き耐性用回転補正パス）
   // ---------------------------------------------------------------------------
 
-  function initZxingAuxEngine() {
-    if (zxingInitialized) {
-      return zxingAvailable;
+  function clearZxingWatchdog() {
+    if (zxingWatchdogTimer !== null) {
+      clearTimeout(zxingWatchdogTimer);
+      zxingWatchdogTimer = null;
     }
-    zxingInitialized = true;
+  }
+
+  function syncZxingStatsFlags() {
+    if (!scanStats) {
+      return;
+    }
+    scanStats.zxingAvailable = zxingAvailable;
+    scanStats.zxingState = zxingWorkerState;
+    scanStats.zxingDisabledReason = zxingDisabledReason;
+  }
+
+  function disableZxingWorker(reason) {
+    clearZxingWatchdog();
+    zxingWorkerBusy = false;
+    zxingInFlightMeta = null;
     zxingAvailable = false;
-
-    try {
-      const Z = window.ZXing;
-      if (
-        !Z ||
-        typeof Z.MultiFormatReader !== "function" ||
-        !Z.DecodeHintType ||
-        !Z.BarcodeFormat ||
-        typeof Z.PlanarYUVLuminanceSource !== "function" ||
-        typeof Z.HybridBinarizer !== "function" ||
-        typeof Z.BinaryBitmap !== "function"
-      ) {
-        return false;
+    zxingWorkerState = "disabled";
+    zxingDisabledReason = reason ? String(reason) : "worker disabled";
+    if (zxingWorker) {
+      try {
+        zxingWorker.terminate();
+      } catch (_err) {
+        // 無視
       }
+      zxingWorker = null;
+    }
+    syncZxingStatsFlags();
+  }
 
-      const F = Z.BarcodeFormat;
-      const H = Z.DecodeHintType;
-      const possibleFormats = [
-        F.QR_CODE,
-        F.EAN_13,
-        F.EAN_8,
-        F.CODE_128,
-        F.CODE_39,
-        F.UPC_A,
-        F.UPC_E,
-      ].filter(function (fmt) {
-        return fmt !== undefined && fmt !== null;
-      });
-
-      const hints = new Map();
-      hints.set(H.TRY_HARDER, true);
-      hints.set(H.POSSIBLE_FORMATS, possibleFormats);
-
-      const reader = new Z.MultiFormatReader();
-      zxingHints = hints;
-      zxingReader = reader;
-      zxingAvailable = true;
-    } catch (_err) {
+  function terminateZxingWorker() {
+    clearZxingWatchdog();
+    zxingWorkerBusy = false;
+    zxingInFlightMeta = null;
+    if (zxingWorker) {
+      try {
+        zxingWorker.terminate();
+      } catch (_err) {
+        // 無視
+      }
+      zxingWorker = null;
+    }
+    if (zxingWorkerState !== "disabled") {
+      zxingWorkerState = "idle";
       zxingAvailable = false;
-      zxingReader = null;
-      zxingHints = null;
     }
-
-    if (scanStats) {
-      scanStats.zxingAvailable = zxingAvailable;
-    }
-    return zxingAvailable;
-  }
-
-  function mapZxingFormatToBdFormat(zxingFormat) {
-    const Z = window.ZXing;
-    const F = Z && Z.BarcodeFormat;
-    if (F) {
-      if (zxingFormat === F.QR_CODE) return "qr_code";
-      if (zxingFormat === F.EAN_13) return "ean_13";
-      if (zxingFormat === F.EAN_8) return "ean_8";
-      if (zxingFormat === F.CODE_128) return "code_128";
-      if (zxingFormat === F.CODE_39) return "code_39";
-      if (zxingFormat === F.UPC_A) return "upc_a";
-      if (zxingFormat === F.UPC_E) return "upc_e";
-      const reverseName = F[zxingFormat];
-      if (typeof reverseName === "string") {
-        return reverseName.toLowerCase();
-      }
-    }
-    return typeof zxingFormat === "string"
-      ? zxingFormat.toLowerCase()
-      : "unknown";
-  }
-
-  function extractZxingResultPoints(result) {
-    if (!result) {
-      return [];
-    }
-    const rawPts =
-      typeof result.getResultPoints === "function"
-        ? result.getResultPoints()
-        : result.resultPoints;
-    if (!Array.isArray(rawPts) || rawPts.length === 0) {
-      return [];
-    }
-    const pts = [];
-    for (let i = 0; i < rawPts.length; i++) {
-      const rp = rawPts[i];
-      if (!rp) {
-        continue;
-      }
-      const x = typeof rp.getX === "function" ? Number(rp.getX()) : Number(rp.x);
-      const y = typeof rp.getY === "function" ? Number(rp.getY()) : Number(rp.y);
-      if (Number.isFinite(x) && Number.isFinite(y)) {
-        pts.push({ x: x, y: y });
-      }
-    }
-    return pts;
+    syncZxingStatsFlags();
   }
 
   function clampFullFramePoint(pt, sourceW, sourceH) {
@@ -3058,7 +3343,7 @@
     };
   }
 
-  // 回転済み canvas 座標 (x_rot, y_rot) → 縮小済みクロップ canvas 座標 (x_in, y_in)
+  // 回転済み画像座標 (x_rot, y_rot) → 縮小済みクロップ座標 (x_in, y_in)
   // 順変換: x_rot = rotW/2 + (x_in - inW/2)*cos - (y_in - inH/2)*sin
   //         y_rot = rotH/2 + (x_in - inW/2)*sin + (y_in - inH/2)*cos
   // 逆変換（-θ回転）:
@@ -3073,7 +3358,7 @@
     };
   }
 
-  // 縮小済みクロップ canvas 座標 (x_in, y_in) → 全フレーム動画座標 (x_full, y_full)
+  // 縮小済みクロップ座標 (x_in, y_in) → 全フレーム動画座標 (x_full, y_full)
   // 強化クロップ倍率 scaleX = dstW/sw、ZXing 縮小率 zxingScaleX = inW/dstW より
   // 合成倍率 scaleX * zxingScaleX = inW / sw となるため、
   // fullX = sx + (x_in / zxingScaleX) / scaleX = sx + (x_in / inW) * sw
@@ -3119,41 +3404,35 @@
     ];
   }
 
-  function buildBarcodeFromZxingResult(
-    result,
-    cosA,
-    sinA,
-    rotW,
-    rotH,
-    inW,
-    inH,
-    zxingScaleX,
-    zxingScaleY,
-    cropInfo,
-    sourceW,
-    sourceH
-  ) {
-    const rawValue =
-      result && typeof result.getText === "function"
-        ? String(result.getText() || "").trim()
-        : "";
-    if (!rawValue) {
+  function buildBarcodeFromZxingWorkerPayload(data, meta) {
+    const rawValue = String((data && data.rawValue) || "").trim();
+    if (!rawValue || !meta || !meta.cropInfo) {
       return null;
     }
 
-    const zxingFormat =
-      typeof result.getBarcodeFormat === "function"
-        ? result.getBarcodeFormat()
-        : null;
-    const bdFormat = mapZxingFormatToBdFormat(zxingFormat);
+    const bdFormat =
+      typeof data.format === "string" && data.format
+        ? data.format.toLowerCase()
+        : "unknown";
+    const cosA = Number.isFinite(Number(data.cosA)) ? Number(data.cosA) : 1;
+    const sinA = Number.isFinite(Number(data.sinA)) ? Number(data.sinA) : 0;
+    const rotW = Number(data.rotW) || meta.inW;
+    const rotH = Number(data.rotH) || meta.inH;
+    const inW = Number(data.inW) || meta.inW;
+    const inH = Number(data.inH) || meta.inH;
+    const cropInfo = meta.cropInfo;
+    const sourceW = meta.sourceW;
+    const sourceH = meta.sourceH;
 
-    const rotPts = extractZxingResultPoints(result);
+    const rotPts = Array.isArray(data.resultPoints)
+      ? data.resultPoints.map(normalizePoint).filter(Boolean)
+      : [];
     const fullPts = rotPts.map(function (pt) {
       const ptIn = inverseRotatePoint(pt, rotW, rotH, inW, inH, cosA, sinA);
       return inverseScaleAndCropPoint(
         ptIn,
-        zxingScaleX,
-        zxingScaleY,
+        meta.zxingScaleX,
+        meta.zxingScaleY,
         cropInfo,
         sourceW,
         sourceH
@@ -3212,167 +3491,389 @@
     };
   }
 
-  function decodeCanvasWithZxing(canvas, ctx) {
-    const w = canvas.width;
-    const h = canvas.height;
-    if (w <= 0 || h <= 0) {
-      return null;
+  function hasBarcodeKeyInList(list, targetKey) {
+    if (!targetKey || !Array.isArray(list) || list.length === 0) {
+      return false;
     }
-    const imageData = ctx.getImageData(0, 0, w, h);
-    const rgba = imageData.data;
-    const pixelCount = w * h;
-    if (!zxingGrayBuffer || zxingGrayBuffer.length < pixelCount) {
-      zxingGrayBuffer = new Uint8ClampedArray(pixelCount);
-    }
-    const gray =
-      zxingGrayBuffer.length === pixelCount
-        ? zxingGrayBuffer
-        : zxingGrayBuffer.subarray(0, pixelCount);
-
-    for (let i = 0, p = 0; p < pixelCount; i += 4, p++) {
-      // Rec.601 輝度近似: (306*R + 601*G + 117*B + 512) >> 10
-      gray[p] = (306 * rgba[i] + 601 * rgba[i + 1] + 117 * rgba[i + 2] + 512) >> 10;
-    }
-
-    const Z = window.ZXing;
-    // PlanarYUVLuminanceSource は isRotateSupported()===false のため、
-    // HTMLCanvasElementLuminanceSource 内部の90度回転副作用を回避できる
-    const luminanceSource = new Z.PlanarYUVLuminanceSource(
-      gray,
-      w,
-      h,
-      0,
-      0,
-      w,
-      h,
-      false
-    );
-    const binarizer = new Z.HybridBinarizer(luminanceSource);
-    const bitmap = new Z.BinaryBitmap(binarizer);
-    try {
-      // 重要: hints は decode の第2引数で必ず渡す（setHints だけでは decode 時に上書きされる）
-      return zxingReader.decode(bitmap, zxingHints);
-    } finally {
-      if (typeof zxingReader.reset === "function") {
-        zxingReader.reset();
+    for (let i = 0; i < list.length; i++) {
+      if (buildBarcodeDedupeKey(list[i]) === targetKey) {
+        return true;
       }
+    }
+    return false;
+  }
+
+  function handleZxingWorkerResult(data) {
+    const reqId = data.requestId;
+    const meta =
+      zxingInFlightMeta && zxingInFlightMeta.requestId === reqId
+        ? zxingInFlightMeta
+        : null;
+
+    if (meta || reqId === zxingWorkerRequestSeq) {
+      clearZxingWatchdog();
+      zxingInFlightMeta = null;
+      zxingWorkerBusy = false;
+    }
+
+    if (scanStats) {
+      if (typeof data.durationMs === "number" && Number.isFinite(data.durationMs)) {
+        recordPassStat(scanStats.passes.zxing, data.durationMs);
+      }
+      if (meta && typeof meta.sentPerfMs === "number") {
+        recordPassStat(
+          scanStats.passes.zxingRoundTrip,
+          Math.max(0, getNowPerfMs() - meta.sentPerfMs)
+        );
+      }
+    }
+
+    if (!data.ok) {
+      zxingConsecutiveErrors += 1;
+      if (zxingConsecutiveErrors >= 5) {
+        disableZxingWorker(data.error || "worker decode failures");
+      }
+      return;
+    }
+
+    zxingConsecutiveErrors = 0;
+
+    if (!data.found || !meta) {
+      return;
+    }
+
+    if (
+      meta.sessionId !== scanSessionId ||
+      meta.modeVersion !== scanModeVersion ||
+      !isScanning ||
+      isTransitioning ||
+      activeBackend !== "native"
+    ) {
+      return;
+    }
+
+    const nowMs = Date.now();
+    if (nowMs - meta.sentAtMs > ZXING_RESULT_MAX_AGE_MS) {
+      return;
+    }
+
+    const converted = buildBarcodeFromZxingWorkerPayload(data, meta);
+    if (!converted) {
+      return;
+    }
+
+    if (scanStats && data.matchedAngle !== null && data.matchedAngle !== undefined) {
+      scanStats.zxingHits += 1;
+      const angleKey = String(data.matchedAngle);
+      scanStats.zxingHitAngles[angleKey] =
+        (scanStats.zxingHitAngles[angleKey] || 0) + 1;
+      if (scanStats.lastCycle) {
+        scanStats.lastCycle.zxingMatchedAngle = data.matchedAngle;
+        scanStats.lastCycle.counts.zxing = 1;
+      }
+    }
+
+    const convertedKey = buildBarcodeDedupeKey(converted);
+    const hasFreshBdSnapshot = Boolean(
+      lastNativeBdSnapshot &&
+        nowMs - lastNativeBdSnapshot.atMs <= ZXING_BD_SNAPSHOT_TTL_MS &&
+        lastNativeBdSnapshot.sourceW === meta.sourceW &&
+        lastNativeBdSnapshot.sourceH === meta.sourceH
+    );
+
+    if (hasFreshBdSnapshot) {
+      // より新しいフレームで BarcodeDetector が既に中央枠内ターゲットを検出済みなら、古い ZXing 結果で上書きしない
+      if (
+        lastNativeBdSnapshot.hasInZoneHit &&
+        lastNativeBdSnapshot.atMs > meta.sentAtMs
+      ) {
+        return;
+      }
+      // 直近の BarcodeDetector が既に同一コードを実 cornerPoints で検出済みなら古い座標で上書きしない
+      if (
+        hasBarcodeKeyInList(lastNativeBdSnapshot.fullBarcodes, convertedKey) ||
+        hasBarcodeKeyInList(lastNativeBdSnapshot.enhancedBarcodes, convertedKey)
+      ) {
+        return;
+      }
+      const merged = mergeNativePassDetections(
+        lastNativeBdSnapshot.fullBarcodes,
+        lastNativeBdSnapshot.enhancedBarcodes,
+        [converted]
+      );
+      processNativeFrameDetections(merged, meta.sourceW, meta.sourceH, {
+        ranFullFrame: false,
+      });
+    } else {
+      processNativeFrameDetections([converted], meta.sourceW, meta.sourceH, {
+        ranFullFrame: false,
+      });
+    }
+
+    if (
+      scanStats &&
+      typeof console !== "undefined" &&
+      typeof console.debug === "function"
+    ) {
+      console.debug("[barcode-scanner] zxing-worker hit", {
+        matchedAngle: data.matchedAngle,
+        workerMs: roundStatMs(data.durationMs || 0),
+        roundTripMs: roundStatMs(getNowPerfMs() - meta.sentPerfMs),
+        zxingHits: scanStats.zxingHits,
+        loadLevel: loadSheddingLevel,
+      });
     }
   }
 
-  function runZxingAuxPass(enhancedCanvas, cropInfo, sourceW, sourceH) {
-    if (!initZxingAuxEngine() || !enhancedCanvas || !cropInfo) {
-      return { detections: [], matchedAngle: null };
+  function handleZxingWorkerMessage(event) {
+    const data = event && event.data;
+    if (!data || typeof data !== "object") {
+      return;
+    }
+
+    if (data.type === "ready") {
+      if (data.ok) {
+        zxingWorkerState = "ready";
+        zxingAvailable = true;
+        zxingDisabledReason = null;
+        zxingConsecutiveErrors = 0;
+        syncZxingStatsFlags();
+      } else {
+        disableZxingWorker(data.error || "worker init failed");
+      }
+      return;
+    }
+
+    if (data.type === "result") {
+      handleZxingWorkerResult(data);
+    }
+  }
+
+  function handleZxingWorkerError(err) {
+    if (err && typeof err.preventDefault === "function") {
+      err.preventDefault();
+    }
+    const reason =
+      err && err.message
+        ? "worker error: " + err.message
+        : "worker runtime error";
+    disableZxingWorker(reason);
+  }
+
+  function ensureZxingWorker() {
+    if (zxingWorkerState === "disabled") {
+      return false;
+    }
+    if (zxingWorkerState === "ready" && zxingWorker) {
+      return true;
+    }
+    if (zxingWorkerState === "initializing" && zxingWorker) {
+      return false;
+    }
+
+    if (typeof window.Worker !== "function") {
+      disableZxingWorker("Web Worker API unavailable");
+      return false;
+    }
+
+    try {
+      const worker = new window.Worker(ZXING_WORKER_URL);
+      zxingWorker = worker;
+      zxingWorkerState = "initializing";
+      zxingAvailable = false;
+      zxingWorkerBusy = false;
+      zxingInFlightMeta = null;
+      zxingConsecutiveErrors = 0;
+
+      worker.onmessage = handleZxingWorkerMessage;
+      worker.onerror = handleZxingWorkerError;
+      worker.onmessageerror = function () {
+        clearZxingWatchdog();
+        zxingWorkerBusy = false;
+        zxingInFlightMeta = null;
+        zxingConsecutiveErrors += 1;
+        if (zxingConsecutiveErrors >= 5) {
+          disableZxingWorker("worker messageerror");
+        }
+      };
+
+      syncZxingStatsFlags();
+      return false;
+    } catch (err) {
+      const reason =
+        err && err.message
+          ? "worker creation failed: " + err.message
+          : "worker creation failed";
+      disableZxingWorker(reason);
+      return false;
+    }
+  }
+
+  async function dispatchZxingWorkerFrame(
+    sourceInput,
+    cropInfo,
+    sourceW,
+    sourceH,
+    loadProfile,
+    sessionId
+  ) {
+    if (
+      !zxingWorker ||
+      zxingWorkerState !== "ready" ||
+      zxingWorkerBusy ||
+      !sourceInput ||
+      !cropInfo
+    ) {
+      return { dispatched: false, syncMs: 0 };
     }
 
     const dstW = cropInfo.dstW;
     const dstH = cropInfo.dstH;
     if (dstW <= 0 || dstH <= 0) {
-      return { detections: [], matchedAngle: null };
+      return { dispatched: false, syncMs: 0 };
     }
 
-    // ZXing 同期デコードの負荷を抑えるため、長辺が上限を超える場合は縮小する
+    const tPrepTotal0 = getNowPerfMs();
+    const maxLongEdge =
+      loadProfile && loadProfile.zxingMaxLongEdge
+        ? loadProfile.zxingMaxLongEdge
+        : 1280;
     const longEdge = Math.max(dstW, dstH);
-    const downScale =
-      longEdge > ZXING_MAX_LONG_EDGE ? ZXING_MAX_LONG_EDGE / longEdge : 1;
+    const downScale = longEdge > maxLongEdge ? maxLongEdge / longEdge : 1;
     const inW = Math.max(1, Math.round(dstW * downScale));
     const inH = Math.max(1, Math.round(dstH * downScale));
     const zxingScaleX = inW / dstW;
     const zxingScaleY = inH / dstH;
 
-    if (!zxingScaledCanvas) {
-      zxingScaledCanvas = document.createElement("canvas");
-      zxingScaledCtx = zxingScaledCanvas.getContext("2d", {
-        willReadFrequently: true,
-      });
-    }
-    if (!zxingScaledCtx) {
-      return { detections: [], matchedAngle: null };
-    }
-    if (zxingScaledCanvas.width !== inW || zxingScaledCanvas.height !== inH) {
-      zxingScaledCanvas.width = inW;
-      zxingScaledCanvas.height = inH;
-    }
-    zxingScaledCtx.imageSmoothingEnabled = true;
-    if ("imageSmoothingQuality" in zxingScaledCtx) {
-      zxingScaledCtx.imageSmoothingQuality = "high";
-    }
-    zxingScaledCtx.drawImage(enhancedCanvas, 0, 0, dstW, dstH, 0, 0, inW, inH);
+    let drawSource = sourceInput;
+    let tempBitmap = null;
 
-    for (let i = 0; i < ZXING_ROTATION_ANGLES.length; i++) {
-      const angleDeg = ZXING_ROTATION_ANGLES[i];
-      let targetCanvas = zxingScaledCanvas;
-      let targetCtx = zxingScaledCtx;
-      let rotW = inW;
-      let rotH = inH;
-      let cosA = 1;
-      let sinA = 0;
-
-      if (angleDeg !== 0) {
-        if (!zxingRotateCanvas) {
-          zxingRotateCanvas = document.createElement("canvas");
-          zxingRotateCtx = zxingRotateCanvas.getContext("2d", {
-            willReadFrequently: true,
-          });
+    // 縮小が必要な場合は createImageBitmap で GPU/非同期縮小してから 1:1 読み出しする
+    if (
+      downScale < 1 &&
+      nativeImageBitmapSupport === "supported" &&
+      typeof window.createImageBitmap === "function"
+    ) {
+      try {
+        const resized = await window.createImageBitmap(sourceInput, {
+          resizeWidth: inW,
+          resizeHeight: inH,
+          resizeQuality: "medium",
+        });
+        if (resized && resized.width === inW && resized.height === inH) {
+          tempBitmap = resized;
+          drawSource = resized;
+        } else {
+          closeImageBitmapSafe(resized);
         }
-        if (!zxingRotateCtx) {
-          continue;
-        }
-        const rad = (angleDeg * Math.PI) / 180;
-        cosA = Math.cos(rad);
-        sinA = Math.sin(rad);
-        rotW = Math.max(1, Math.ceil(Math.abs(cosA) * inW + Math.abs(sinA) * inH));
-        rotH = Math.max(1, Math.ceil(Math.abs(sinA) * inW + Math.abs(cosA) * inH));
-
-        if (zxingRotateCanvas.width !== rotW || zxingRotateCanvas.height !== rotH) {
-          zxingRotateCanvas.width = rotW;
-          zxingRotateCanvas.height = rotH;
-        }
-
-        zxingRotateCtx.save();
-        zxingRotateCtx.setTransform(1, 0, 0, 1, 0, 0);
-        // 余白を中間グレーで塗りつぶし、回転角の境界エッジによる二値化ノイズを抑える
-        zxingRotateCtx.fillStyle = ZXING_ROTATE_BG_COLOR;
-        zxingRotateCtx.fillRect(0, 0, rotW, rotH);
-        zxingRotateCtx.imageSmoothingEnabled = true;
-        if ("imageSmoothingQuality" in zxingRotateCtx) {
-          zxingRotateCtx.imageSmoothingQuality = "high";
-        }
-        zxingRotateCtx.translate(rotW / 2, rotH / 2);
-        zxingRotateCtx.rotate(rad);
-        zxingRotateCtx.drawImage(zxingScaledCanvas, -inW / 2, -inH / 2, inW, inH);
-        zxingRotateCtx.restore();
-
-        targetCanvas = zxingRotateCanvas;
-        targetCtx = zxingRotateCtx;
+      } catch (_resizeErr) {
+        // 縮小フォールバックとして drawImage を使用
       }
+    }
+
+    try {
+      if (
+        sessionId !== scanSessionId ||
+        !isScanning ||
+        activeBackend !== "native" ||
+        !zxingWorker ||
+        zxingWorkerState !== "ready" ||
+        zxingWorkerBusy
+      ) {
+        return { dispatched: false, syncMs: 0 };
+      }
+
+      const tSync0 = getNowPerfMs();
+      if (!zxingScaledCanvas) {
+        zxingScaledCanvas = document.createElement("canvas");
+        zxingScaledCtx = zxingScaledCanvas.getContext("2d", {
+          willReadFrequently: true,
+        });
+      }
+      if (!zxingScaledCtx) {
+        return { dispatched: false, syncMs: getNowPerfMs() - tSync0 };
+      }
+      if (zxingScaledCanvas.width !== inW || zxingScaledCanvas.height !== inH) {
+        zxingScaledCanvas.width = inW;
+        zxingScaledCanvas.height = inH;
+      }
+
+      if (tempBitmap || (inW === dstW && inH === dstH)) {
+        zxingScaledCtx.drawImage(drawSource, 0, 0);
+      } else {
+        zxingScaledCtx.imageSmoothingEnabled = true;
+        if ("imageSmoothingQuality" in zxingScaledCtx) {
+          zxingScaledCtx.imageSmoothingQuality = "medium";
+        }
+        zxingScaledCtx.drawImage(drawSource, 0, 0, dstW, dstH, 0, 0, inW, inH);
+      }
+
+      const imageData = zxingScaledCtx.getImageData(0, 0, inW, inH);
+      const rgbaBuffer = imageData.data.buffer;
+
+      zxingWorkerRequestSeq += 1;
+      const requestId = zxingWorkerRequestSeq;
+      const sentAtMs = Date.now();
+      const sentPerfMs = getNowPerfMs();
+
+      zxingWorkerBusy = true;
+      zxingInFlightMeta = {
+        requestId: requestId,
+        sessionId: sessionId,
+        modeVersion: scanModeVersion,
+        sentAtMs: sentAtMs,
+        sentPerfMs: sentPerfMs,
+        cropInfo: cropInfo,
+        inW: inW,
+        inH: inH,
+        zxingScaleX: zxingScaleX,
+        zxingScaleY: zxingScaleY,
+        sourceW: sourceW,
+        sourceH: sourceH,
+      };
+
+      clearZxingWatchdog();
+      zxingWatchdogTimer = setTimeout(function () {
+        if (
+          zxingWorkerBusy &&
+          zxingInFlightMeta &&
+          zxingInFlightMeta.requestId === requestId
+        ) {
+          disableZxingWorker("worker decode timeout");
+        }
+      }, ZXING_WORKER_TIMEOUT_MS);
 
       try {
-        const result = decodeCanvasWithZxing(targetCanvas, targetCtx);
-        if (result) {
-          const converted = buildBarcodeFromZxingResult(
-            result,
-            cosA,
-            sinA,
-            rotW,
-            rotH,
-            inW,
-            inH,
-            zxingScaleX,
-            zxingScaleY,
-            cropInfo,
-            sourceW,
-            sourceH
-          );
-          if (converted) {
-            return { detections: [converted], matchedAngle: angleDeg };
-          }
-        }
-      } catch (_decodeErr) {
-        // NotFoundException 等のデコード未検出・例外は握りつぶして次角度へ
+        zxingWorker.postMessage(
+          {
+            type: "decode",
+            requestId: requestId,
+            sessionId: sessionId,
+            width: inW,
+            height: inH,
+            rgbaBuffer: rgbaBuffer,
+            angles: ZXING_ROTATION_ANGLES,
+          },
+          [rgbaBuffer]
+        );
+      } catch (postErr) {
+        disableZxingWorker(
+          postErr && postErr.message
+            ? "worker postMessage failed: " + postErr.message
+            : "worker postMessage failed"
+        );
+        return { dispatched: false, syncMs: getNowPerfMs() - tSync0 };
       }
-    }
 
-    return { detections: [], matchedAngle: null };
+      const syncMs = getNowPerfMs() - tSync0;
+      if (scanStats) {
+        scanStats.zxingDispatches += 1;
+        recordPassStat(scanStats.passes.zxingPrep, getNowPerfMs() - tPrepTotal0);
+      }
+      return { dispatched: true, syncMs: syncMs };
+    } finally {
+      closeImageBitmapSafe(tempBitmap);
+    }
   }
 
   function buildBarcodeDedupeKey(barcode) {
@@ -3503,24 +4004,32 @@
     const cycleIndex = nativeCycleIndex;
     nativeCycleIndex += 1;
 
-    // 6サイクル周期の非重複スケジューリング:
-    // - 毎サイクル (0..5): 強化クロップ BarcodeDetector
-    // - 3サイクルに1回 (slot 0, 4): 全フレーム BarcodeDetector（枠外・副次コード把握用）
-    // - 2サイクルに1回 (slot 1, 3, 5): ZXing 補助パス（全フレームと一切重複しないオフセット）
-    const cycleSlot = cycleIndex % 6;
-    const shouldRunFullFrame = cycleSlot === 0 || cycleSlot === 4;
-    const shouldRunZxing = cycleIndex % 2 === 1 && initZxingAuxEngine();
+    const loadProfile = getCurrentLoadProfile();
+    // トーチ・ズーム・モード切替直後は非必須パスを一時抑制し UI 操作応答を最優先する
+    const isUserInteracting =
+      lastUserControlPerfMs > 0 &&
+      stepStartMs - lastUserControlPerfMs < USER_CONTROL_PRIORITY_MS;
+
+    // 適応的スケジューリング:
+    // - 毎サイクル: 強化クロップ BarcodeDetector（createImageBitmap GPU/非同期優先）
+    // - 負荷レベルに応じた頻度: 全フレーム BarcodeDetector（重負荷・操作中はスキップ）
+    // - 非全フレームサイクルかつ Worker アイドル時: ZXing 補助デコードを Web Worker へ非同期投入
+    const shouldRunFullFrame =
+      !isUserInteracting &&
+      loadProfile.fullFrameEvery > 0 &&
+      cycleIndex % loadProfile.fullFrameEvery === 0;
 
     const sourceW = video.videoWidth;
     const sourceH = video.videoHeight;
 
     let enhancedBarcodes = [];
     let fullBarcodes = [];
-    let zxingBarcodes = [];
-    let zxingMatchedAngle = null;
     let enhancedSucceeded = false;
     let fullSucceeded = false;
     let switchedToCanvasSource = false;
+    let zxingDispatched = false;
+    let syncWorkMs = 0;
+    let preparedEnhanced = null;
 
     try {
       let metrics = overlayMetrics;
@@ -3534,8 +4043,10 @@
         metrics = syncOverlayLayout();
       }
 
+      // 全フレーム canvas コピーは video 直接入力非対応端末かつ全フレーム実行サイクル時のみ行う
       let detectInput = video;
       if (shouldRunFullFrame && nativeUseCanvasSource) {
+        const tFullCopy0 = getNowPerfMs();
         if (!nativeOffscreenCanvas) {
           nativeOffscreenCanvas = document.createElement("canvas");
           nativeOffscreenCtx = nativeOffscreenCanvas.getContext("2d", {
@@ -3551,28 +4062,50 @@
         }
         nativeOffscreenCtx.drawImage(video, 0, 0, sourceW, sourceH);
         detectInput = nativeOffscreenCanvas;
+        syncWorkMs += getNowPerfMs() - tFullCopy0;
       }
 
-      // 中央ターゲット周辺をクロップ・拡大（全フレームと同一タイミングのフレームを使用）
-      let enhancedCropInfo = null;
+      const cropSource =
+        shouldRunFullFrame && nativeUseCanvasSource ? nativeOffscreenCanvas : video;
+
+      // 中央ターゲット周辺をクロップ・適正サイズへスケール（対応環境は createImageBitmap で非同期/GPU 化）
       try {
-        enhancedCropInfo = drawEnhancedCropToCanvas(
-          shouldRunFullFrame && nativeUseCanvasSource ? nativeOffscreenCanvas : video,
+        preparedEnhanced = await prepareEnhancedCrop(
+          cropSource,
           sourceW,
           sourceH,
-          metrics
+          metrics,
+          loadProfile
         );
       } catch (_cropErr) {
-        enhancedCropInfo = null;
+        preparedEnhanced = null;
       }
 
+      if (sessionId !== scanSessionId || !isScanning || activeBackend !== "native") {
+        return;
+      }
+
+      if (preparedEnhanced) {
+        syncWorkMs += preparedEnhanced.syncMs || 0;
+        if (scanStats) {
+          recordPassStat(scanStats.passes.enhancedPrep, preparedEnhanced.prepMs || 0);
+          scanStats.imageBitmapMode = nativeImageBitmapSupport;
+        }
+      }
+
+      const enhancedCropInfo = preparedEnhanced ? preparedEnhanced.cropInfo : null;
+
       // パス1（毎サイクル）: 中央強化クロップ BarcodeDetector
-      if (enhancedCropInfo && nativeEnhancedCanvas) {
+      if (preparedEnhanced && preparedEnhanced.input && enhancedCropInfo) {
         const t0 = getNowPerfMs();
         try {
-          const rawEnhanced = await nativeDetector.detect(nativeEnhancedCanvas);
+          const rawEnhanced = await nativeDetector.detect(preparedEnhanced.input);
           if (sessionId !== scanSessionId || !isScanning || activeBackend !== "native") {
             return;
+          }
+          if (preparedEnhanced.isBitmap) {
+            nativeImageBitmapSupport = "supported";
+            nativeImageBitmapErrors = 0;
           }
           enhancedSucceeded = true;
           if (Array.isArray(rawEnhanced) && rawEnhanced.length > 0) {
@@ -3583,15 +4116,60 @@
               .filter(Boolean);
           }
         } catch (_enhancedErr) {
-          enhancedBarcodes = [];
+          if (sessionId !== scanSessionId || !isScanning || activeBackend !== "native") {
+            return;
+          }
+          // ImageBitmap 入力非対応の BarcodeDetector 実装なら即座に従来キャンバス方式へフォールバック再試行
+          if (preparedEnhanced.isBitmap) {
+            closeImageBitmapSafe(preparedEnhanced.input);
+            preparedEnhanced.input = null;
+            preparedEnhanced.isBitmap = false;
+            if (nativeImageBitmapSupport === "unknown") {
+              nativeImageBitmapSupport = "unsupported";
+            } else {
+              nativeImageBitmapErrors += 1;
+              if (nativeImageBitmapErrors >= 3) {
+                nativeImageBitmapSupport = "unsupported";
+              }
+            }
+            const tRetry0 = getNowPerfMs();
+            const fallbackOk = drawEnhancedCropToCanvas(
+              cropSource,
+              enhancedCropInfo,
+              loadProfile.enhancedQuality
+            );
+            syncWorkMs += getNowPerfMs() - tRetry0;
+            if (fallbackOk && nativeEnhancedCanvas) {
+              preparedEnhanced.input = nativeEnhancedCanvas;
+              try {
+                const rawFallback = await nativeDetector.detect(nativeEnhancedCanvas);
+                if (sessionId !== scanSessionId || !isScanning || activeBackend !== "native") {
+                  return;
+                }
+                enhancedSucceeded = true;
+                if (Array.isArray(rawFallback) && rawFallback.length > 0) {
+                  enhancedBarcodes = rawFallback
+                    .map(function (item) {
+                      return inverseTransformBarcodeFromCrop(item, enhancedCropInfo);
+                    })
+                    .filter(Boolean);
+                }
+              } catch (_fallbackErr) {
+                enhancedBarcodes = [];
+              }
+            }
+          } else {
+            enhancedBarcodes = [];
+          }
         } finally {
           if (scanStats) {
             recordPassStat(scanStats.passes.enhanced, getNowPerfMs() - t0);
+            scanStats.imageBitmapMode = nativeImageBitmapSupport;
           }
         }
       }
 
-      // パス2（3サイクルに1回）: 全フレーム BarcodeDetector（枠外・副次コード把握用）
+      // パス2（負荷に応じた間隔）: 全フレーム BarcodeDetector（枠外・副次コード把握用）
       if (shouldRunFullFrame) {
         const t0 = getNowPerfMs();
         try {
@@ -3622,37 +4200,6 @@
         }
       }
 
-      // パス3（2サイクルに1回・全フレーム非重複オフセット）: ZXing 補助パス（傾き回転補正）
-      if (shouldRunZxing && enhancedCropInfo && nativeEnhancedCanvas) {
-        const t0 = getNowPerfMs();
-        try {
-          const aux = runZxingAuxPass(
-            nativeEnhancedCanvas,
-            enhancedCropInfo,
-            sourceW,
-            sourceH
-          );
-          if (aux && Array.isArray(aux.detections)) {
-            zxingBarcodes = aux.detections;
-            zxingMatchedAngle = aux.matchedAngle;
-          }
-        } catch (_zxingErr) {
-          zxingBarcodes = [];
-          zxingMatchedAngle = null;
-        } finally {
-          const zxingDurMs = getNowPerfMs() - t0;
-          if (scanStats) {
-            recordPassStat(scanStats.passes.zxing, zxingDurMs);
-            if (zxingBarcodes.length > 0 && zxingMatchedAngle !== null) {
-              scanStats.zxingHits += 1;
-              const angleKey = String(zxingMatchedAngle);
-              scanStats.zxingHitAngles[angleKey] =
-                (scanStats.zxingHitAngles[angleKey] || 0) + 1;
-            }
-          }
-        }
-      }
-
       if (sessionId !== scanSessionId || !isScanning || activeBackend !== "native") {
         return;
       }
@@ -3670,32 +4217,105 @@
         }
       }
 
+      // BarcodeDetector 結果を即座に UI へ反映（通常コードの認識ラグをゼロにする）
+      const tPost0 = getNowPerfMs();
       const mergedBarcodes = mergeNativePassDetections(
         fullBarcodes,
         enhancedBarcodes,
-        zxingBarcodes
+        null
       );
+      const bdProcessResult = processNativeFrameDetections(
+        mergedBarcodes,
+        sourceW,
+        sourceH,
+        { ranFullFrame: shouldRunFullFrame && fullSucceeded }
+      );
+      syncWorkMs += getNowPerfMs() - tPost0;
+
+      lastNativeBdSnapshot = {
+        atMs: Date.now(),
+        sourceW: sourceW,
+        sourceH: sourceH,
+        fullBarcodes: fullBarcodes,
+        enhancedBarcodes: enhancedBarcodes,
+        hasInZoneHit: Boolean(bdProcessResult && bdProcessResult.hasInZoneHit),
+        hasCrosshairHit: Boolean(
+          bdProcessResult && bdProcessResult.hasCrosshairHit
+        ),
+      };
+
+      // パス3（非同期 Web Worker・全フレーム非重複）: ZXing 回転補正補助パス
+      // メインスレッドはデコード完了を待たず、Worker がアイドル状態のときだけ最新フレームを投入する
+      if (
+        !isUserInteracting &&
+        !shouldRunFullFrame &&
+        preparedEnhanced &&
+        preparedEnhanced.input &&
+        enhancedCropInfo &&
+        zxingWorkerState === "ready"
+      ) {
+        const hasInZoneHit = Boolean(
+          bdProcessResult && bdProcessResult.hasInZoneHit
+        );
+        const hasCrosshairHit = Boolean(
+          bdProcessResult && bdProcessResult.hasCrosshairHit
+        );
+        let zxingInterval = 0;
+        if (!hasInZoneHit) {
+          zxingInterval = loadProfile.zxingEvery;
+        } else if (!hasCrosshairHit) {
+          zxingInterval = loadProfile.zxingWhenBdHitEvery;
+        }
+
+        const isZxingDue =
+          zxingInterval > 0 &&
+          cycleIndex - zxingLastDispatchCycle >= zxingInterval;
+        if (isZxingDue) {
+          if (zxingWorkerBusy) {
+            if (scanStats) {
+              scanStats.zxingDroppedBusy += 1;
+            }
+          } else {
+            const dispatchRes = await dispatchZxingWorkerFrame(
+              preparedEnhanced.input,
+              enhancedCropInfo,
+              sourceW,
+              sourceH,
+              loadProfile,
+              sessionId
+            );
+            syncWorkMs += dispatchRes.syncMs || 0;
+            if (dispatchRes.dispatched) {
+              zxingDispatched = true;
+              zxingLastDispatchCycle = cycleIndex;
+            }
+          }
+        }
+      }
+
+      if (sessionId !== scanSessionId || !isScanning || activeBackend !== "native") {
+        return;
+      }
 
       if (scanStats) {
         scanStats.cycleCount += 1;
         scanStats.lastCycle = {
           index: cycleIndex,
-          ranEnhanced: Boolean(enhancedCropInfo && nativeEnhancedCanvas),
+          ranEnhanced: Boolean(preparedEnhanced && enhancedCropInfo),
           ranFullFrame: shouldRunFullFrame && fullSucceeded,
-          ranZxing: Boolean(shouldRunZxing && enhancedCropInfo && nativeEnhancedCanvas),
-          zxingMatchedAngle: zxingMatchedAngle,
+          ranZxing: zxingDispatched,
+          zxingMatchedAngle: scanStats.lastCycle
+            ? scanStats.lastCycle.zxingMatchedAngle
+            : null,
+          loadLevel: loadSheddingLevel,
           counts: {
             enhanced: enhancedBarcodes.length,
             fullFrame: fullBarcodes.length,
-            zxing: zxingBarcodes.length,
+            zxing: 0,
             merged: mergedBarcodes.length,
           },
         };
       }
-
-      processNativeFrameDetections(mergedBarcodes, sourceW, sourceH, {
-        ranFullFrame: shouldRunFullFrame && fullSucceeded,
-      });
     } catch (_err) {
       if (sessionId !== scanSessionId || !isScanning || activeBackend !== "native") {
         return;
@@ -3707,29 +4327,41 @@
         return;
       }
     } finally {
+      if (preparedEnhanced && preparedEnhanced.isBitmap) {
+        closeImageBitmapSafe(preparedEnhanced.input);
+      }
       nativeDetectInFlight = false;
+      if (sessionId !== scanSessionId || !isScanning) {
+        releaseNativeCanvasBuffers();
+      }
     }
 
     const elapsedMs = Math.max(0, getNowPerfMs() - stepStartMs);
     if (scanStats) {
       recordPassStat(scanStats.passes.cycle, elapsedMs);
-      if (
-        zxingBarcodes.length > 0 ||
-        (scanStats.cycleCount > 0 &&
-          scanStats.cycleCount % SCAN_STATS_DEBUG_LOG_EVERY === 0)
-      ) {
-        if (typeof console !== "undefined" && typeof console.debug === "function") {
-          console.debug("[barcode-scanner] stats", {
-            cycle: scanStats.cycleCount,
-            intervalAvgMs: scanStats.passes.interval.avgMs,
-            cycleAvgMs: scanStats.passes.cycle.avgMs,
-            enhancedAvgMs: scanStats.passes.enhanced.avgMs,
-            fullFrameAvgMs: scanStats.passes.fullFrame.avgMs,
-            zxingAvgMs: scanStats.passes.zxing.avgMs,
-            zxingHits: scanStats.zxingHits,
-            zxingMatchedAngle: zxingMatchedAngle,
-          });
-        }
+      recordPassStat(scanStats.passes.syncWork, syncWorkMs);
+    }
+    updateLoadSheddingState(elapsedMs, syncWorkMs);
+
+    if (
+      scanStats &&
+      scanStats.cycleCount > 0 &&
+      scanStats.cycleCount % SCAN_STATS_DEBUG_LOG_EVERY === 0
+    ) {
+      if (typeof console !== "undefined" && typeof console.debug === "function") {
+        console.debug("[barcode-scanner] stats", {
+          cycle: scanStats.cycleCount,
+          loadLevel: loadSheddingLevel,
+          imageBitmapMode: nativeImageBitmapSupport,
+          intervalAvgMs: scanStats.passes.interval.avgMs,
+          cycleAvgMs: scanStats.passes.cycle.avgMs,
+          syncWorkAvgMs: scanStats.passes.syncWork.avgMs,
+          enhancedAvgMs: scanStats.passes.enhanced.avgMs,
+          fullFrameAvgMs: scanStats.passes.fullFrame.avgMs,
+          zxingWorkerAvgMs: scanStats.passes.zxing.avgMs,
+          zxingHits: scanStats.zxingHits,
+          zxingDroppedBusy: scanStats.zxingDroppedBusy,
+        });
       }
     }
     scheduleNextNativeDetect(sessionId, NATIVE_DETECT_CYCLE_MS - elapsedMs);
@@ -3819,7 +4451,10 @@
     isScanning = true;
     activeTargetDetection = null;
     secondaryDetections = [];
-    initZxingAuxEngine();
+    lastNativeBdSnapshot = null;
+    zxingLastDispatchCycle = -999;
+    resetLoadSheddingState();
+    ensureZxingWorker();
     resetScanStats("native");
     applyBestEffortAutofocus(stream);
     attachVideoResizeObserver(video);
@@ -4385,13 +5020,13 @@
           // ページ離脱時のエラーは無視
         }
       }
+      terminateZxingWorker();
     });
   }
 
   function init() {
     records = loadRecords();
     renderRecords();
-    initZxingAuxEngine();
     resetScanStats("idle");
     setScanMode(loadScanMode(), { persist: false, force: true });
     updateCameraUiState("idle");
