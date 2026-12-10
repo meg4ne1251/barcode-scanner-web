@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <meta name="theme-color" content="#1d4ed8">
   <title>バーコード / QR スキャナー</title>
-  <link rel="stylesheet" href="./style.css">
+  <link rel="stylesheet" href="./style.css?v=3">
 </head>
 <body>
   <div class="app">
@@ -43,18 +43,18 @@
           <button
             type="button"
             id="btn-mode-auto"
-            class="mode-btn is-active"
+            class="mode-btn"
             data-mode="auto"
-            aria-pressed="true"
+            aria-pressed="false"
           >
             自動スキャン
           </button>
           <button
             type="button"
             id="btn-mode-shutter"
-            class="mode-btn"
+            class="mode-btn is-active"
             data-mode="shutter"
-            aria-pressed="false"
+            aria-pressed="true"
           >
             シャッター
           </button>
@@ -62,6 +62,19 @@
 
         <div id="scanner-viewport" class="scanner-viewport" data-state="idle">
           <div id="reader" class="scanner-reader"></div>
+          <!-- 中央ターゲットレティクル（pointer-events: none） -->
+          <div id="scanner-reticle" class="scanner-reticle" aria-hidden="true">
+            <div id="scanner-target-box" class="scanner-target-box">
+              <span class="reticle-corner reticle-corner-tl"></span>
+              <span class="reticle-corner reticle-corner-tr"></span>
+              <span class="reticle-corner reticle-corner-bl"></span>
+              <span class="reticle-corner reticle-corner-br"></span>
+              <span class="reticle-crosshair"></span>
+            </div>
+            <div class="reticle-hint">中央の枠内に狙うコードを合わせてください</div>
+          </div>
+          <!-- 認識中コード枠表示用オーバーレイcanvas（pointer-events: none） -->
+          <canvas id="scanner-overlay" class="scanner-overlay" aria-hidden="true"></canvas>
           <div id="scanner-placeholder" class="scanner-placeholder">
             <div class="scanner-placeholder-icon" aria-hidden="true">
               <svg viewBox="0 0 48 48" width="44" height="44" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
@@ -81,7 +94,7 @@
         </div>
 
         <!-- シャッター操作エリア（シャッターモード時のみ表示） -->
-        <div id="shutter-panel" class="shutter-panel hidden" data-detected="false">
+        <div id="shutter-panel" class="shutter-panel" data-detected="false">
           <div class="shutter-status-row" aria-live="polite">
             <span id="shutter-status-badge" class="shutter-status-badge">停止中</span>
             <span id="shutter-preview" class="shutter-preview">「カメラ開始」を押してコードをかざしてください</span>
@@ -189,6 +202,6 @@
   </div>
 
   <script src="./vendor/html5-qrcode.min.js"></script>
-  <script src="./app.js"></script>
+  <script src="./app.js?v=3"></script>
 </body>
 </html>

@@ -2,14 +2,53 @@
   "use strict";
 
   const STORAGE_KEY = "barcode_scanner_records_v1";
-  const MODE_STORAGE_KEY = "barcode_scanner_mode_v1";
+  // v1 で保存されていた旧デフォルト（自動スキャン）を初回のみリセットし、シャッターを新デフォルトとする
+  const MODE_STORAGE_KEY = "barcode_scanner_mode_v2";
   const DEBOUNCE_MS = 2000;
-  const SHUTTER_HOLD_MS = 1500;
-  const SHUTTER_POLL_INTERVAL_MS = 150;
+  // 赤枠表示とシャッタープレビューの保持時間を統一し、両者が常に一致するようにする
+  const DETECTION_HOLD_MS = 600;
+  // 枠外・副次コード（オレンジ破線）の表示保持時間
+  const SECONDARY_HOLD_MS = 350;
+  // 検出有効期限の監視・オーバーレイ再描画のポーリング間隔
+  const DETECTION_POLL_INTERVAL_MS = 80;
+  // ネイティブ BarcodeDetector の検出間隔（約12fps）
+  const NATIVE_DETECT_INTERVAL_MS = 80;
 
   const SCAN_MODES = {
     AUTO: "auto",
     SHUTTER: "shutter",
+  };
+
+  // ネイティブ BarcodeDetector API で利用するバーコード形式
+  const REQUESTED_BD_FORMATS = [
+    "qr_code",
+    "ean_13",
+    "ean_8",
+    "code_128",
+    "code_39",
+    "upc_a",
+    "upc_e",
+  ];
+
+  // ネイティブ BarcodeDetector を採用するための必須形式
+  // （macOS Chrome の Apple Vision バックエンドは UPC-A を EAN-13 として扱うため upc_a のみ欠落を許容）
+  const CORE_BD_FORMATS = [
+    "qr_code",
+    "ean_13",
+    "ean_8",
+    "code_128",
+    "code_39",
+    "upc_e",
+  ];
+
+  const BARCODE_DETECTOR_FORMAT_MAP = {
+    qr_code: "QR_CODE",
+    ean_13: "EAN_13",
+    ean_8: "EAN_8",
+    code_128: "CODE_128",
+    code_39: "CODE_39",
+    upc_a: "UPC_A",
+    upc_e: "UPC_E",
   };
 
   const FORMAT_LABELS = {
@@ -35,6 +74,10 @@
     btnModeAuto: document.getElementById("btn-mode-auto"),
     btnModeShutter: document.getElementById("btn-mode-shutter"),
     scannerViewport: document.getElementById("scanner-viewport"),
+    reader: document.getElementById("reader"),
+    scannerReticle: document.getElementById("scanner-reticle"),
+    scannerTargetBox: document.getElementById("scanner-target-box"),
+    scannerOverlay: document.getElementById("scanner-overlay"),
     shutterPanel: document.getElementById("shutter-panel"),
     shutterStatusBadge: document.getElementById("shutter-status-badge"),
     shutterPreview: document.getElementById("shutter-preview"),
@@ -61,14 +104,37 @@
   // アプリ状態
   let records = [];
   let html5Qrcode = null;
+  let activeBackend = null; // "native" | "html5-qrcode" | null
   let isScanning = false;
   let isTransitioning = false;
   let cameraUiState = "idle";
   let selectedCameraId = "";
-  let scanMode = SCAN_MODES.AUTO;
-  let pendingDetection = null;
-  let shutterPollTimer = null;
+  let scanMode = SCAN_MODES.SHUTTER;
+  let scanSessionId = 0;
+
+  // ネイティブ BarcodeDetector バックエンド状態
+  let nativeDetector = null;
+  let nativeStream = null;
+  let nativeVideoElement = null;
+  let nativeOffscreenCanvas = null;
+  let nativeOffscreenCtx = null;
+  let nativeUseCanvasSource = false;
+  let nativeDetectTimer = null;
+  let nativeDetectInFlight = false;
+  let nativeConsecutiveErrors = 0;
+  let nativeHasSucceeded = false;
+
+  // 赤枠表示・シャッタープレビュー共通の検出状態（単一ソース）
+  let activeTargetDetection = null;
+  let secondaryDetections = [];
+  let detectionPollTimer = null;
   let lastShutterUiSignature = "";
+  let overlayMetrics = null;
+  let viewportResizeObserver = null;
+  let videoResizeObserver = null;
+  let observedVideoElement = null;
+
+  // 重複デバウンス・フィードバック状態
   let lastDetectedCode = null;
   let lastDetectedAt = 0;
   let flashTimer = null;
@@ -122,6 +188,14 @@
       return FORMAT_LABELS.UNKNOWN;
     }
     return FORMAT_LABELS[formatCode] || String(formatCode);
+  }
+
+  function mapBarcodeDetectorFormat(rawFormat) {
+    if (!rawFormat) {
+      return "UNKNOWN";
+    }
+    const key = String(rawFormat).toLowerCase();
+    return BARCODE_DETECTOR_FORMAT_MAP[key] || String(rawFormat).toUpperCase();
   }
 
   function extractFormatName(decodedResult) {
@@ -201,9 +275,9 @@
       if (saved === SCAN_MODES.SHUTTER || saved === SCAN_MODES.AUTO) {
         return saved;
       }
-      return SCAN_MODES.AUTO;
+      return SCAN_MODES.SHUTTER;
     } catch (_err) {
-      return SCAN_MODES.AUTO;
+      return SCAN_MODES.SHUTTER;
     }
   }
 
@@ -294,6 +368,775 @@
   }
 
   // ---------------------------------------------------------------------------
+  // 中央ターゲット枠・座標変換・オーバーレイ描画
+  // ---------------------------------------------------------------------------
+
+  // 密集ラベル（AP の MAC アドレスシール等）で隣接コードを拾いにくくするため、
+  // 従来の幅85%/360px・高さ65%/240px から中央寄りの小さめの領域に絞る。
+  // ネイティブ BarcodeDetector のターゲットゾーン判定と html5-qrcode の qrbox で共通使用する。
+  function computeTargetBoxDimensions(viewfinderWidth, viewfinderHeight) {
+    const safeW = Math.max(66, Math.floor(viewfinderWidth || 0));
+    const safeH = Math.max(66, Math.floor(viewfinderHeight || 0));
+    const maxWidth = Math.max(50, safeW - 16);
+    const maxHeight = Math.max(50, safeH - 16);
+    const rawWidth = Math.floor(safeW * 0.64);
+    const rawHeight = Math.floor(safeH * 0.36);
+    const width = Math.max(50, Math.min(Math.max(rawWidth, 160), 260, maxWidth));
+    const height = Math.max(50, Math.min(Math.max(rawHeight, 104), 140, maxHeight));
+    return { width: width, height: height };
+  }
+
+  function getActiveVideoElement() {
+    if (nativeVideoElement && nativeVideoElement.isConnected) {
+      return nativeVideoElement;
+    }
+    return elements.reader ? elements.reader.querySelector("video") : null;
+  }
+
+  function getVideoContentMetrics(video, canvasRect) {
+    if (!video || !canvasRect || canvasRect.width <= 0 || canvasRect.height <= 0) {
+      return null;
+    }
+    const videoRect = video.getBoundingClientRect();
+    if (videoRect.width <= 0 || videoRect.height <= 0) {
+      return null;
+    }
+
+    const elLeft = videoRect.left - canvasRect.left;
+    const elTop = videoRect.top - canvasRect.top;
+    const elW = videoRect.width;
+    const elH = videoRect.height;
+    const vw = video.videoWidth || 0;
+    const vh = video.videoHeight || 0;
+
+    if (vw <= 0 || vh <= 0) {
+      return {
+        elLeft: elLeft,
+        elTop: elTop,
+        elWidth: elW,
+        elHeight: elH,
+        renderLeft: elLeft,
+        renderTop: elTop,
+        renderWidth: elW,
+        renderHeight: elH,
+        videoWidth: 0,
+        videoHeight: 0,
+        scaleX: 1,
+        scaleY: 1,
+      };
+    }
+
+    let objectFit = "contain";
+    try {
+      const computedFit = window.getComputedStyle(video).objectFit;
+      if (computedFit) {
+        objectFit = computedFit;
+      }
+    } catch (_err) {
+      // スタイル取得失敗時は contain 扱い
+    }
+
+    let renderW = elW;
+    let renderH = elH;
+    let renderLeft = elLeft;
+    let renderTop = elTop;
+    let scaleX = elW / vw;
+    let scaleY = elH / vh;
+
+    if (objectFit === "cover") {
+      const scale = Math.max(elW / vw, elH / vh);
+      renderW = vw * scale;
+      renderH = vh * scale;
+      renderLeft = elLeft + (elW - renderW) / 2;
+      renderTop = elTop + (elH - renderH) / 2;
+      scaleX = scale;
+      scaleY = scale;
+    } else if (objectFit !== "fill") {
+      const scale = Math.min(elW / vw, elH / vh);
+      renderW = vw * scale;
+      renderH = vh * scale;
+      renderLeft = elLeft + (elW - renderW) / 2;
+      renderTop = elTop + (elH - renderH) / 2;
+      scaleX = scale;
+      scaleY = scale;
+    }
+
+    return {
+      elLeft: elLeft,
+      elTop: elTop,
+      elWidth: elW,
+      elHeight: elH,
+      renderLeft: renderLeft,
+      renderTop: renderTop,
+      renderWidth: renderW,
+      renderHeight: renderH,
+      videoWidth: vw,
+      videoHeight: vh,
+      scaleX: scaleX,
+      scaleY: scaleY,
+    };
+  }
+
+  function applyReticleBoxStyle(targetBox) {
+    if (!elements.scannerTargetBox || !targetBox) {
+      return;
+    }
+    elements.scannerTargetBox.style.left = targetBox.x.toFixed(1) + "px";
+    elements.scannerTargetBox.style.top = targetBox.y.toFixed(1) + "px";
+    elements.scannerTargetBox.style.width = targetBox.width.toFixed(1) + "px";
+    elements.scannerTargetBox.style.height = targetBox.height.toFixed(1) + "px";
+    elements.scannerTargetBox.style.transform = "none";
+  }
+
+  function clearOverlayCanvas() {
+    const canvas = elements.scannerOverlay;
+    if (!canvas) {
+      return;
+    }
+    const ctx = canvas.getContext("2d");
+    if (!ctx) {
+      return;
+    }
+    ctx.save();
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
+    ctx.restore();
+  }
+
+  function syncOverlayLayout() {
+    const canvas = elements.scannerOverlay;
+    if (!canvas || cameraUiState !== "active") {
+      overlayMetrics = null;
+      clearOverlayCanvas();
+      return null;
+    }
+
+    const canvasRect = canvas.getBoundingClientRect();
+    const cssWidth = canvasRect.width;
+    const cssHeight = canvasRect.height;
+    if (cssWidth <= 0 || cssHeight <= 0) {
+      return null;
+    }
+
+    const dpr = Math.min(window.devicePixelRatio || 1, 3);
+    const backingW = Math.max(1, Math.round(cssWidth * dpr));
+    const backingH = Math.max(1, Math.round(cssHeight * dpr));
+    if (canvas.width !== backingW || canvas.height !== backingH) {
+      canvas.width = backingW;
+      canvas.height = backingH;
+    }
+
+    const video = getActiveVideoElement();
+    const videoMetrics = getVideoContentMetrics(video, canvasRect);
+
+    // ターゲット枠は映像表示領域の中央に配置
+    const refLeft = videoMetrics ? videoMetrics.renderLeft : 0;
+    const refTop = videoMetrics ? videoMetrics.renderTop : 0;
+    const refWidth = videoMetrics ? videoMetrics.renderWidth : cssWidth;
+    const refHeight = videoMetrics ? videoMetrics.renderHeight : cssHeight;
+    const boxSize = computeTargetBoxDimensions(refWidth, refHeight);
+
+    const targetBox = {
+      x: refLeft + (refWidth - boxSize.width) / 2,
+      y: refTop + (refHeight - boxSize.height) / 2,
+      width: boxSize.width,
+      height: boxSize.height,
+    };
+
+    applyReticleBoxStyle(targetBox);
+
+    overlayMetrics = {
+      canvasWidth: cssWidth,
+      canvasHeight: cssHeight,
+      dpr: dpr,
+      videoMetrics: videoMetrics,
+      targetBox: targetBox,
+    };
+
+    renderOverlay();
+    return overlayMetrics;
+  }
+
+  function scheduleOverlaySync() {
+    if (typeof window.requestAnimationFrame === "function") {
+      window.requestAnimationFrame(function () {
+        syncOverlayLayout();
+      });
+    } else {
+      syncOverlayLayout();
+    }
+  }
+
+  function attachVideoResizeObserver(video) {
+    disconnectVideoResizeObserver();
+    if (!video) {
+      return;
+    }
+    observedVideoElement = video;
+    video.addEventListener("loadedmetadata", syncOverlayLayout);
+    video.addEventListener("resize", syncOverlayLayout);
+    if (typeof window.ResizeObserver === "function") {
+      videoResizeObserver = new window.ResizeObserver(function () {
+        syncOverlayLayout();
+      });
+      videoResizeObserver.observe(video);
+    }
+  }
+
+  function disconnectVideoResizeObserver() {
+    if (observedVideoElement) {
+      observedVideoElement.removeEventListener("loadedmetadata", syncOverlayLayout);
+      observedVideoElement.removeEventListener("resize", syncOverlayLayout);
+      observedVideoElement = null;
+    }
+    if (videoResizeObserver) {
+      videoResizeObserver.disconnect();
+      videoResizeObserver = null;
+    }
+  }
+
+  function normalizePoint(pt) {
+    if (!pt || typeof pt !== "object") {
+      return null;
+    }
+    const x = Number(pt.x);
+    const y = Number(pt.y);
+    if (!Number.isFinite(x) || !Number.isFinite(y)) {
+      return null;
+    }
+    return { x: x, y: y };
+  }
+
+  function rectToCorners(rect) {
+    if (!rect || typeof rect !== "object") {
+      return null;
+    }
+    const x = Number(rect.x != null ? rect.x : rect.left);
+    const y = Number(rect.y != null ? rect.y : rect.top);
+    const w = Number(rect.width);
+    const h = Number(rect.height);
+    if (
+      !Number.isFinite(x) ||
+      !Number.isFinite(y) ||
+      !Number.isFinite(w) ||
+      !Number.isFinite(h) ||
+      (w <= 0 && h <= 0)
+    ) {
+      return null;
+    }
+    return [
+      { x: x, y: y },
+      { x: x + w, y: y },
+      { x: x + w, y: y + h },
+      { x: x, y: y + h },
+    ];
+  }
+
+  function extractRawPointsFromDetectedBarcode(barcode) {
+    if (!barcode || typeof barcode !== "object") {
+      return null;
+    }
+
+    // BarcodeDetector の実コーナーポイント（通常4点）を最優先で使用
+    if (Array.isArray(barcode.cornerPoints) && barcode.cornerPoints.length >= 3) {
+      const valid = barcode.cornerPoints.map(normalizePoint).filter(Boolean);
+      if (valid.length >= 3) {
+        return { points: valid, isRealCorners: true };
+      }
+    }
+
+    // cornerPoints が2点以下または欠落している場合は boundingBox（4隅）を使用
+    const bboxCorners = rectToCorners(barcode.boundingBox);
+    if (bboxCorners) {
+      return { points: bboxCorners, isRealCorners: false };
+    }
+
+    if (Array.isArray(barcode.cornerPoints) && barcode.cornerPoints.length === 2) {
+      const p0 = normalizePoint(barcode.cornerPoints[0]);
+      const p1 = normalizePoint(barcode.cornerPoints[1]);
+      if (p0 && p1) {
+        return { points: [p0, p1], isRealCorners: true };
+      }
+    }
+
+    return null;
+  }
+
+  // html5-qrcode フォールバック時の防御的座標抽出:
+  // vendor/html5-qrcode.min.js (v2.3.8) の実装を確認したところ、
+  // BarcodeDetectorDelegate / ZXingHtml5QrcodeDecoder のいずれも
+  // cornerPoints / boundingBox / resultPoints を破棄し { text, format, debugData } のみ返す。
+  // そのため v2.3.8 同梱版では通常 null が返り、中央 qrbox 領域の近似赤枠にフォールバックする。
+  // 将来ライブラリ更新等で座標が返るようになった場合は qrbox 切り抜き座標として変換する。
+  function extractPointsFromHtml5QrcodeResult(decodedResult) {
+    const res = decodedResult && decodedResult.result ? decodedResult.result : null;
+    if (!res || typeof res !== "object") {
+      return null;
+    }
+    if (Array.isArray(res.cornerPoints) && res.cornerPoints.length >= 3) {
+      const pts = res.cornerPoints.map(normalizePoint).filter(Boolean);
+      if (pts.length >= 3) {
+        return { points: pts, isRealCorners: true };
+      }
+    }
+    if (Array.isArray(res.resultPoints) && res.resultPoints.length >= 2) {
+      const pts = res.resultPoints.map(normalizePoint).filter(Boolean);
+      if (pts.length >= 2) {
+        return { points: pts, isRealCorners: true };
+      }
+    }
+    if (res.boundingBox) {
+      const bboxCorners = rectToCorners(res.boundingBox);
+      if (bboxCorners) {
+        return { points: bboxCorners, isRealCorners: false };
+      }
+    }
+    return null;
+  }
+
+  function projectSourcePoints(sourcePoints, coordSpace, sourceWidth, sourceHeight, metrics) {
+    if (!Array.isArray(sourcePoints) || sourcePoints.length === 0 || !metrics) {
+      return null;
+    }
+
+    if (coordSpace === "video") {
+      const vm = metrics.videoMetrics;
+      if (!vm || vm.renderWidth <= 0 || vm.renderHeight <= 0) {
+        return null;
+      }
+      const refW = sourceWidth > 0 ? sourceWidth : vm.videoWidth;
+      const refH = sourceHeight > 0 ? sourceHeight : vm.videoHeight;
+      if (refW <= 0 || refH <= 0) {
+        return null;
+      }
+      return sourcePoints.map(function (pt) {
+        return {
+          x: vm.renderLeft + (pt.x / refW) * vm.renderWidth,
+          y: vm.renderTop + (pt.y / refH) * vm.renderHeight,
+        };
+      });
+    }
+
+    if (coordSpace === "qrbox") {
+      const tb = metrics.targetBox;
+      if (!tb || tb.width <= 0 || tb.height <= 0) {
+        return null;
+      }
+      const refW = sourceWidth > 0 ? sourceWidth : tb.width;
+      const refH = sourceHeight > 0 ? sourceHeight : tb.height;
+      return sourcePoints.map(function (pt) {
+        return {
+          x: tb.x + (pt.x / refW) * tb.width,
+          y: tb.y + (pt.y / refH) * tb.height,
+        };
+      });
+    }
+
+    return null;
+  }
+
+  function computePolygonStats(points) {
+    let minX = Infinity;
+    let minY = Infinity;
+    let maxX = -Infinity;
+    let maxY = -Infinity;
+    let sumX = 0;
+    let sumY = 0;
+
+    for (let i = 0; i < points.length; i++) {
+      const pt = points[i];
+      if (pt.x < minX) minX = pt.x;
+      if (pt.y < minY) minY = pt.y;
+      if (pt.x > maxX) maxX = pt.x;
+      if (pt.y > maxY) maxY = pt.y;
+      sumX += pt.x;
+      sumY += pt.y;
+    }
+
+    const count = points.length || 1;
+    return {
+      minX: minX,
+      minY: minY,
+      maxX: maxX,
+      maxY: maxY,
+      width: maxX - minX,
+      height: maxY - minY,
+      centerX: sumX / count,
+      centerY: sumY / count,
+    };
+  }
+
+  function isPointInRect(x, y, rect) {
+    return (
+      x >= rect.x &&
+      x <= rect.x + rect.width &&
+      y >= rect.y &&
+      y <= rect.y + rect.height
+    );
+  }
+
+  function isPointInPolygon(x, y, polygon) {
+    if (!Array.isArray(polygon) || polygon.length < 3) {
+      return false;
+    }
+    let inside = false;
+    for (let i = 0, j = polygon.length - 1; i < polygon.length; j = i++) {
+      const xi = polygon[i].x;
+      const yi = polygon[i].y;
+      const xj = polygon[j].x;
+      const yj = polygon[j].y;
+      const intersect =
+        yi > y !== yj > y &&
+        x < ((xj - xi) * (y - yi)) / (yj - yi + 1e-9) + xi;
+      if (intersect) {
+        inside = !inside;
+      }
+    }
+    return inside;
+  }
+
+  // 1次元バーコード等で高さ/幅が極端に薄い線分として返された場合でも視認可能な枠にする
+  function ensureVisiblePolygon(points) {
+    if (!Array.isArray(points) || points.length === 0) {
+      return null;
+    }
+    const stats = computePolygonStats(points);
+    if (points.length === 2 || stats.width < 10 || stats.height < 10) {
+      const padX = stats.width < 14 ? (14 - stats.width) / 2 : 0;
+      const padY = stats.height < 14 ? (14 - stats.height) / 2 : 0;
+      return [
+        { x: stats.minX - padX, y: stats.minY - padY },
+        { x: stats.maxX + padX, y: stats.minY - padY },
+        { x: stats.maxX + padX, y: stats.maxY + padY },
+        { x: stats.minX - padX, y: stats.maxY + padY },
+      ];
+    }
+    return points;
+  }
+
+  function traceRoundedRect(ctx, x, y, width, height, radius) {
+    const r = Math.max(0, Math.min(radius, width / 2, height / 2));
+    ctx.beginPath();
+    ctx.moveTo(x + r, y);
+    ctx.lineTo(x + width - r, y);
+    ctx.quadraticCurveTo(x + width, y, x + width, y + r);
+    ctx.lineTo(x + width, y + height - r);
+    ctx.quadraticCurveTo(x + width, y + height, x + width - r, y + height);
+    ctx.lineTo(x + r, y + height);
+    ctx.quadraticCurveTo(x, y + height, x, y + height - r);
+    ctx.lineTo(x, y + r);
+    ctx.quadraticCurveTo(x, y, x + r, y);
+    ctx.closePath();
+  }
+
+  function tracePolygon(ctx, points) {
+    ctx.beginPath();
+    ctx.moveTo(points[0].x, points[0].y);
+    for (let i = 1; i < points.length; i++) {
+      ctx.lineTo(points[i].x, points[i].y);
+    }
+    ctx.closePath();
+  }
+
+  function drawCodeLabelPill(ctx, codeText, centerX, topY, bottomY, canvasWidth, canvasHeight) {
+    if (!codeText) {
+      return;
+    }
+    const label =
+      codeText.length > 24 ? codeText.slice(0, 23) + "…" : codeText;
+
+    ctx.save();
+    ctx.font =
+      '700 12px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace';
+    const textWidth = ctx.measureText(label).width;
+    const padX = 8;
+    const pillW = Math.min(canvasWidth - 16, textWidth + padX * 2);
+    const pillH = 22;
+
+    let x = centerX - pillW / 2;
+    x = Math.max(8, Math.min(canvasWidth - pillW - 8, x));
+
+    let y = topY - pillH - 6;
+    if (y < 6) {
+      y = Math.min(canvasHeight - pillH - 6, bottomY + 6);
+    }
+    y = Math.max(6, y);
+
+    traceRoundedRect(ctx, x, y, pillW, pillH, 6);
+    ctx.fillStyle = "rgba(15, 23, 42, 0.88)";
+    ctx.fill();
+    ctx.lineWidth = 1.5;
+    ctx.strokeStyle = "#ef4444";
+    ctx.stroke();
+
+    ctx.fillStyle = "#ffffff";
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.fillText(label, x + pillW / 2, y + pillH / 2 + 0.5, pillW - padX);
+    ctx.restore();
+  }
+
+  function drawSecondaryPolygon(ctx, points) {
+    const drawPts = ensureVisiblePolygon(points);
+    if (!drawPts || drawPts.length < 3) {
+      return;
+    }
+    ctx.save();
+    ctx.lineJoin = "round";
+    ctx.lineCap = "round";
+
+    // 背景コントラスト確保用の暗色アウトライン
+    tracePolygon(ctx, drawPts);
+    ctx.fillStyle = "rgba(245, 158, 11, 0.10)";
+    ctx.fill();
+    ctx.setLineDash([6, 4]);
+    ctx.lineWidth = 4;
+    ctx.strokeStyle = "rgba(15, 23, 42, 0.72)";
+    ctx.stroke();
+
+    // 枠外・非選択コードをオレンジ破線で区別表示
+    tracePolygon(ctx, drawPts);
+    ctx.lineWidth = 2;
+    ctx.strokeStyle = "rgba(251, 146, 60, 0.95)";
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  function drawTargetOverlay(ctx, detection, metrics) {
+    if (!detection || !metrics || !metrics.targetBox) {
+      return;
+    }
+
+    let drawPts = null;
+    let isRealCorners = false;
+
+    if (
+      detection.coordSpace !== "approx-target" &&
+      Array.isArray(detection.sourcePoints) &&
+      detection.sourcePoints.length >= 2
+    ) {
+      const projected = projectSourcePoints(
+        detection.sourcePoints,
+        detection.coordSpace,
+        detection.sourceWidth,
+        detection.sourceHeight,
+        metrics
+      );
+      if (projected && projected.length >= 2) {
+        drawPts = ensureVisiblePolygon(projected);
+        isRealCorners = Boolean(detection.isRealCorners && projected.length >= 3);
+      }
+    }
+
+    ctx.save();
+    ctx.lineJoin = "round";
+    ctx.lineCap = "round";
+
+    if (drawPts && drawPts.length >= 3) {
+      // 実コーナーポイント／バウンディングボックスに基づく赤枠ポリゴン
+      tracePolygon(ctx, drawPts);
+      ctx.fillStyle = "rgba(239, 68, 68, 0.15)";
+      ctx.fill();
+
+      ctx.lineWidth = 6;
+      ctx.strokeStyle = "rgba(15, 23, 42, 0.72)";
+      ctx.stroke();
+
+      tracePolygon(ctx, drawPts);
+      ctx.lineWidth = 3.5;
+      ctx.strokeStyle = "#ef4444";
+      ctx.stroke();
+
+      if (isRealCorners) {
+        for (let i = 0; i < drawPts.length; i++) {
+          ctx.beginPath();
+          ctx.arc(drawPts[i].x, drawPts[i].y, 3.8, 0, Math.PI * 2);
+          ctx.fillStyle = "#ef4444";
+          ctx.fill();
+          ctx.lineWidth = 1.5;
+          ctx.strokeStyle = "#ffffff";
+          ctx.stroke();
+        }
+      }
+
+      const stats = computePolygonStats(drawPts);
+      drawCodeLabelPill(
+        ctx,
+        detection.code,
+        (stats.minX + stats.maxX) / 2,
+        stats.minY,
+        stats.maxY,
+        metrics.canvasWidth,
+        metrics.canvasHeight
+      );
+    } else {
+      // html5-qrcode v2.3.8 フォールバック時の近似赤枠（中央 qrbox 領域を表示）
+      const tb = metrics.targetBox;
+      const inset = 4;
+      const rx = tb.x + inset;
+      const ry = tb.y + inset;
+      const rw = Math.max(24, tb.width - inset * 2);
+      const rh = Math.max(24, tb.height - inset * 2);
+
+      traceRoundedRect(ctx, rx, ry, rw, rh, 6);
+      ctx.fillStyle = "rgba(239, 68, 68, 0.12)";
+      ctx.fill();
+
+      ctx.lineWidth = 5.5;
+      ctx.strokeStyle = "rgba(15, 23, 42, 0.68)";
+      ctx.stroke();
+
+      traceRoundedRect(ctx, rx, ry, rw, rh, 6);
+      ctx.lineWidth = 3.5;
+      ctx.strokeStyle = "#ef4444";
+      ctx.stroke();
+
+      drawCodeLabelPill(
+        ctx,
+        detection.code,
+        rx + rw / 2,
+        ry,
+        ry + rh,
+        metrics.canvasWidth,
+        metrics.canvasHeight
+      );
+    }
+
+    ctx.restore();
+  }
+
+  function renderOverlay() {
+    const canvas = elements.scannerOverlay;
+    if (!canvas) {
+      return;
+    }
+    const ctx = canvas.getContext("2d");
+    if (!ctx) {
+      return;
+    }
+
+    if (!isScanning || isTransitioning || !overlayMetrics) {
+      clearOverlayCanvas();
+      return;
+    }
+
+    const metrics = overlayMetrics;
+    const nowMs = Date.now();
+    ctx.save();
+    ctx.setTransform(metrics.dpr, 0, 0, metrics.dpr, 0, 0);
+    ctx.clearRect(0, 0, metrics.canvasWidth, metrics.canvasHeight);
+
+    // 1. 枠外・非選択コード（オレンジ破線）を背面に描画
+    for (let i = 0; i < secondaryDetections.length; i++) {
+      const item = secondaryDetections[i];
+      if (nowMs - item.detectedAt > SECONDARY_HOLD_MS) {
+        continue;
+      }
+      const projected = projectSourcePoints(
+        item.sourcePoints,
+        item.coordSpace,
+        item.sourceWidth,
+        item.sourceHeight,
+        metrics
+      );
+      if (projected && projected.length >= 2) {
+        drawSecondaryPolygon(ctx, projected);
+      }
+    }
+
+    // 2. 中央ターゲットとして認識・選択中のコード（赤枠）を前面に描画
+    const activeTarget = getActiveTargetDetection(nowMs);
+    if (activeTarget) {
+      drawTargetOverlay(ctx, activeTarget, metrics);
+    }
+
+    ctx.restore();
+  }
+
+  // ---------------------------------------------------------------------------
+  // 検出状態の管理（赤枠 & シャッタープレビューの単一ソース）
+  // ---------------------------------------------------------------------------
+
+  function getActiveTargetDetection(nowMs) {
+    if (!isScanning || isTransitioning || !activeTargetDetection) {
+      return null;
+    }
+    const currentMs = typeof nowMs === "number" ? nowMs : Date.now();
+    if (currentMs - activeTargetDetection.detectedAt > DETECTION_HOLD_MS) {
+      return null;
+    }
+    return activeTargetDetection;
+  }
+
+  function hasActiveSecondaryDetections(nowMs) {
+    if (!isScanning || isTransitioning || secondaryDetections.length === 0) {
+      return false;
+    }
+    const currentMs = typeof nowMs === "number" ? nowMs : Date.now();
+    for (let i = 0; i < secondaryDetections.length; i++) {
+      if (currentMs - secondaryDetections[i].detectedAt <= SECONDARY_HOLD_MS) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function clearDetections() {
+    activeTargetDetection = null;
+    secondaryDetections = [];
+    renderOverlay();
+    updateShutterUi();
+  }
+
+  function startDetectionPolling() {
+    if (detectionPollTimer !== null) {
+      return;
+    }
+    detectionPollTimer = setInterval(function () {
+      const nowMs = Date.now();
+      let changed = false;
+
+      if (
+        activeTargetDetection &&
+        nowMs - activeTargetDetection.detectedAt > DETECTION_HOLD_MS
+      ) {
+        activeTargetDetection = null;
+        changed = true;
+      }
+
+      if (secondaryDetections.length > 0) {
+        const alive = secondaryDetections.filter(function (item) {
+          return nowMs - item.detectedAt <= SECONDARY_HOLD_MS;
+        });
+        if (alive.length !== secondaryDetections.length) {
+          secondaryDetections = alive;
+          changed = true;
+        }
+      }
+
+      if (changed) {
+        renderOverlay();
+        updateShutterUi();
+      }
+    }, DETECTION_POLL_INTERVAL_MS);
+  }
+
+  function stopDetectionPolling() {
+    if (detectionPollTimer !== null) {
+      clearInterval(detectionPollTimer);
+      detectionPollTimer = null;
+    }
+  }
+
+  function syncDetectionPolling() {
+    if (isScanning) {
+      startDetectionPolling();
+    } else {
+      stopDetectionPolling();
+    }
+  }
+
+  // ---------------------------------------------------------------------------
   // UI 表示更新
   // ---------------------------------------------------------------------------
 
@@ -365,61 +1208,19 @@
       elements.btnStop.disabled = true;
     }
 
-    syncShutterPolling();
+    syncDetectionPolling();
+    if (state === "active") {
+      scheduleOverlaySync();
+    } else {
+      overlayMetrics = null;
+      clearOverlayCanvas();
+    }
     updateShutterUi();
   }
 
   // ---------------------------------------------------------------------------
   // スキャンモード・シャッター制御
   // ---------------------------------------------------------------------------
-
-  function getActivePendingDetection(nowMs) {
-    if (
-      !isScanning ||
-      isTransitioning ||
-      scanMode !== SCAN_MODES.SHUTTER ||
-      !pendingDetection
-    ) {
-      return null;
-    }
-    const currentMs = typeof nowMs === "number" ? nowMs : Date.now();
-    if (currentMs - pendingDetection.detectedAt > SHUTTER_HOLD_MS) {
-      return null;
-    }
-    return pendingDetection;
-  }
-
-  function clearPendingDetection() {
-    pendingDetection = null;
-    updateShutterUi();
-  }
-
-  function startShutterPolling() {
-    if (shutterPollTimer !== null) {
-      return;
-    }
-    shutterPollTimer = setInterval(function () {
-      if (pendingDetection && !getActivePendingDetection()) {
-        pendingDetection = null;
-      }
-      updateShutterUi();
-    }, SHUTTER_POLL_INTERVAL_MS);
-  }
-
-  function stopShutterPolling() {
-    if (shutterPollTimer !== null) {
-      clearInterval(shutterPollTimer);
-      shutterPollTimer = null;
-    }
-  }
-
-  function syncShutterPolling() {
-    if (isScanning && scanMode === SCAN_MODES.SHUTTER) {
-      startShutterPolling();
-    } else {
-      stopShutterPolling();
-    }
-  }
 
   function updateModeUi() {
     const isShutter = scanMode === SCAN_MODES.SHUTTER;
@@ -434,8 +1235,13 @@
   }
 
   function updateShutterUi() {
+    const nowMs = Date.now();
     const isShutter = scanMode === SCAN_MODES.SHUTTER;
-    const active = getActivePendingDetection();
+    const active = getActiveTargetDetection(nowMs);
+    const hasOutOfZone = !active && hasActiveSecondaryDetections(nowMs);
+
+    // ビューポートの検出ハイライトは赤枠の有効状態と常時同期
+    elements.scannerViewport.classList.toggle("is-detecting", Boolean(active));
 
     let state = "waiting";
     if (!isShutter) {
@@ -444,6 +1250,8 @@
       state = cameraUiState === "starting" ? "starting" : "idle";
     } else if (active) {
       state = "detected";
+    } else if (hasOutOfZone) {
+      state = "out-of-zone";
     }
 
     const signature =
@@ -455,7 +1263,6 @@
 
     const isDetected = state === "detected";
     elements.shutterPanel.dataset.detected = isDetected ? "true" : "false";
-    elements.scannerViewport.classList.toggle("is-detecting", isDetected);
     elements.btnShutter.classList.toggle("is-detected", isDetected);
     elements.btnShutter.disabled = !isDetected;
 
@@ -470,9 +1277,14 @@
       elements.shutterPreview.textContent = "カメラを起動しています...";
       elements.shutterPreview.title = "";
       elements.shutterBtnLabel.textContent = "シャッター（起動中...）";
+    } else if (state === "out-of-zone") {
+      elements.shutterStatusBadge.textContent = "枠外検出";
+      elements.shutterPreview.textContent = "中央の枠内に合わせてください（枠外にコードあり）";
+      elements.shutterPreview.title = "";
+      elements.shutterBtnLabel.textContent = "シャッター（中央に合わせると有効）";
     } else if (state === "waiting") {
       elements.shutterStatusBadge.textContent = "未検出";
-      elements.shutterPreview.textContent = "コードを枠内にかざしてください";
+      elements.shutterPreview.textContent = "中央の枠内にコードをかざしてください";
       elements.shutterPreview.title = "";
       elements.shutterBtnLabel.textContent = "シャッター（コード未検出）";
     } else {
@@ -498,18 +1310,25 @@
       saveScanMode(scanMode);
     }
 
-    pendingDetection = null;
+    activeTargetDetection = null;
+    secondaryDetections = [];
     updateModeUi();
-    syncShutterPolling();
+    syncDetectionPolling();
+    if (isScanning) {
+      scheduleOverlaySync();
+    } else {
+      clearOverlayCanvas();
+    }
     updateShutterUi();
   }
 
   function handleShutterCapture() {
     ensureAudioContext();
 
-    const active = getActivePendingDetection();
+    // 赤枠で現在ハイライトされているコード（単一ソース）をそのまま登録する
+    const active = getActiveTargetDetection();
     if (!active) {
-      clearPendingDetection();
+      clearDetections();
       return;
     }
 
@@ -754,7 +1573,10 @@
   // ---------------------------------------------------------------------------
 
   function checkCameraEnvironment() {
-    if (typeof window.Html5Qrcode === "undefined" || typeof window.Html5QrcodeSupportedFormats === "undefined") {
+    if (
+      typeof window.Html5Qrcode === "undefined" ||
+      typeof window.Html5QrcodeSupportedFormats === "undefined"
+    ) {
       return {
         ok: false,
         title: "スキャナーライブラリの読み込みに失敗しました",
@@ -875,7 +1697,578 @@
   }
 
   // ---------------------------------------------------------------------------
-  // html5-qrcode カメラ制御
+  // ネイティブ BarcodeDetector API による複数コード同時検出エンジン
+  // ---------------------------------------------------------------------------
+
+  async function createNativeBarcodeDetector() {
+    if (
+      typeof window.BarcodeDetector !== "function" ||
+      typeof window.BarcodeDetector.getSupportedFormats !== "function"
+    ) {
+      return null;
+    }
+
+    try {
+      const supported = await window.BarcodeDetector.getSupportedFormats();
+      if (!Array.isArray(supported) || supported.length === 0) {
+        return null;
+      }
+
+      const supportsCore = CORE_BD_FORMATS.every(function (fmt) {
+        return supported.indexOf(fmt) !== -1;
+      });
+      if (!supportsCore) {
+        return null;
+      }
+
+      const enabledFormats = REQUESTED_BD_FORMATS.filter(function (fmt) {
+        return supported.indexOf(fmt) !== -1;
+      });
+      if (enabledFormats.length === 0) {
+        return null;
+      }
+
+      const detector = new window.BarcodeDetector({ formats: enabledFormats });
+      if (!detector || typeof detector.detect !== "function") {
+        return null;
+      }
+      return detector;
+    } catch (_err) {
+      return null;
+    }
+  }
+
+  async function enumerateVideoCameras() {
+    if (
+      typeof navigator === "undefined" ||
+      !navigator.mediaDevices ||
+      typeof navigator.mediaDevices.enumerateDevices !== "function"
+    ) {
+      return [];
+    }
+    const devices = await navigator.mediaDevices.enumerateDevices();
+    return devices
+      .filter(function (device) {
+        return device.kind === "videoinput" && device.deviceId;
+      })
+      .map(function (device, index) {
+        return {
+          id: device.deviceId,
+          label: device.label || "カメラ " + (index + 1),
+        };
+      });
+  }
+
+  async function acquireNativeCameraStream() {
+    const primaryVideoConstraints = selectedCameraId
+      ? {
+          deviceId: { exact: selectedCameraId },
+          width: { ideal: 1280 },
+          height: { ideal: 720 },
+        }
+      : {
+          facingMode: { ideal: "environment" },
+          width: { ideal: 1280 },
+          height: { ideal: 720 },
+        };
+
+    try {
+      return await navigator.mediaDevices.getUserMedia({
+        audio: false,
+        video: primaryVideoConstraints,
+      });
+    } catch (primaryErr) {
+      const errName = primaryErr && primaryErr.name ? String(primaryErr.name) : "";
+      const errText = String(primaryErr || "").toLowerCase();
+      const canRetrySimple =
+        errName === "OverconstrainedError" ||
+        errName === "ConstraintNotSatisfiedError" ||
+        errName === "NotFoundError" ||
+        errText.includes("overconstrained") ||
+        errText.includes("requested device not found");
+
+      if (!canRetrySimple) {
+        throw primaryErr;
+      }
+
+      if (selectedCameraId) {
+        return await navigator.mediaDevices.getUserMedia({
+          audio: false,
+          video: { deviceId: { exact: selectedCameraId } },
+        });
+      }
+
+      try {
+        const cameras = await enumerateVideoCameras();
+        const fallbackCam = pickPreferredCamera(cameras);
+        if (fallbackCam) {
+          const stream = await navigator.mediaDevices.getUserMedia({
+            audio: false,
+            video: { deviceId: { exact: fallbackCam.id } },
+          });
+          selectedCameraId = fallbackCam.id;
+          return stream;
+        }
+      } catch (_enumErr) {
+        // 最後のフォールバックとして制約なしの video: true を試行
+      }
+
+      return await navigator.mediaDevices.getUserMedia({
+        audio: false,
+        video: true,
+      });
+    }
+  }
+
+  function applyBestEffortAutofocus(stream) {
+    try {
+      const tracks = stream ? stream.getVideoTracks() : [];
+      const track = tracks[0];
+      if (
+        !track ||
+        typeof track.getCapabilities !== "function" ||
+        typeof track.applyConstraints !== "function"
+      ) {
+        return;
+      }
+      const caps = track.getCapabilities();
+      if (caps && Array.isArray(caps.focusMode) && caps.focusMode.indexOf("continuous") !== -1) {
+        track
+          .applyConstraints({ advanced: [{ focusMode: "continuous" }] })
+          .catch(function () {});
+      }
+    } catch (_err) {
+      // 非対応端末は無視
+    }
+  }
+
+  function playVideoAndWaitReady(video) {
+    return new Promise(function (resolve, reject) {
+      let settled = false;
+      const timeoutId = setTimeout(function () {
+        if (!settled) {
+          settled = true;
+          cleanup();
+          resolve();
+        }
+      }, 4000);
+
+      function cleanup() {
+        clearTimeout(timeoutId);
+        video.removeEventListener("playing", onReady);
+        video.removeEventListener("loadedmetadata", onReady);
+        video.removeEventListener("error", onError);
+      }
+
+      function onReady() {
+        if (video.videoWidth > 0 && video.videoHeight > 0 && !settled) {
+          settled = true;
+          cleanup();
+          resolve();
+        }
+      }
+
+      function onError() {
+        if (!settled) {
+          settled = true;
+          cleanup();
+          reject(new Error("カメラ映像の再生に失敗しました"));
+        }
+      }
+
+      video.addEventListener("playing", onReady);
+      video.addEventListener("loadedmetadata", onReady);
+      video.addEventListener("error", onError);
+
+      const playPromise = video.play();
+      if (playPromise && typeof playPromise.then === "function") {
+        playPromise
+          .then(function () {
+            onReady();
+          })
+          .catch(function (err) {
+            if (!settled) {
+              settled = true;
+              cleanup();
+              reject(err);
+            }
+          });
+      } else {
+        onReady();
+      }
+    });
+  }
+
+  function stopNativeStreamResources() {
+    if (nativeDetectTimer !== null) {
+      clearTimeout(nativeDetectTimer);
+      nativeDetectTimer = null;
+    }
+    nativeDetectInFlight = false;
+    nativeConsecutiveErrors = 0;
+    nativeHasSucceeded = false;
+    nativeUseCanvasSource = false;
+    disconnectVideoResizeObserver();
+
+    if (nativeVideoElement) {
+      try {
+        nativeVideoElement.pause();
+        nativeVideoElement.srcObject = null;
+      } catch (_err) {
+        // 無視
+      }
+      nativeVideoElement = null;
+    }
+
+    if (nativeStream) {
+      try {
+        nativeStream.getTracks().forEach(function (track) {
+          track.stop();
+        });
+      } catch (_err) {
+        // 無視
+      }
+      nativeStream = null;
+    }
+
+    if (elements.reader) {
+      elements.reader.textContent = "";
+    }
+  }
+
+  function processNativeFrameDetections(barcodes, sourceWidth, sourceHeight) {
+    let metrics = overlayMetrics;
+    if (
+      !metrics ||
+      !metrics.videoMetrics ||
+      !metrics.targetBox ||
+      metrics.videoMetrics.videoWidth !== sourceWidth ||
+      metrics.videoMetrics.videoHeight !== sourceHeight
+    ) {
+      metrics = syncOverlayLayout();
+    }
+    if (!metrics || !metrics.videoMetrics || !metrics.targetBox) {
+      return;
+    }
+
+    const nowMs = Date.now();
+    const targetBox = metrics.targetBox;
+    const targetCenterX = targetBox.x + targetBox.width / 2;
+    const targetCenterY = targetBox.y + targetBox.height / 2;
+
+    const inZoneCandidates = [];
+    const outOfZoneCandidates = [];
+
+    if (Array.isArray(barcodes)) {
+      for (let i = 0; i < barcodes.length; i++) {
+        const raw = barcodes[i];
+        const code = String((raw && raw.rawValue) || "").trim();
+        if (!code) {
+          continue;
+        }
+        const extracted = extractRawPointsFromDetectedBarcode(raw);
+        if (!extracted || !extracted.points || extracted.points.length < 2) {
+          continue;
+        }
+        const displayPoints = projectSourcePoints(
+          extracted.points,
+          "video",
+          sourceWidth,
+          sourceHeight,
+          metrics
+        );
+        if (!displayPoints || displayPoints.length < 2) {
+          continue;
+        }
+
+        const stats = computePolygonStats(displayPoints);
+        const centerInBox = isPointInRect(stats.centerX, stats.centerY, targetBox);
+        const crosshairHit = isPointInPolygon(
+          targetCenterX,
+          targetCenterY,
+          displayPoints
+        );
+        const inTargetZone = centerInBox || crosshairHit;
+        const distance = Math.hypot(
+          stats.centerX - targetCenterX,
+          stats.centerY - targetCenterY
+        );
+
+        const candidate = {
+          code: code,
+          format: mapBarcodeDetectorFormat(raw.format),
+          sourcePoints: extracted.points,
+          isRealCorners: extracted.isRealCorners,
+          sourceWidth: sourceWidth,
+          sourceHeight: sourceHeight,
+          crosshairHit: crosshairHit,
+          distance: distance,
+        };
+
+        if (inTargetZone) {
+          inZoneCandidates.push(candidate);
+        } else {
+          outOfZoneCandidates.push(candidate);
+        }
+      }
+    }
+
+    // 中央ターゲットゾーン内に複数コードがある場合は、
+    // 中央の十字に直撃しているコード → 中央からの距離が最小のコード の優先順で1件を選択
+    inZoneCandidates.sort(function (a, b) {
+      if (a.crosshairHit !== b.crosshairHit) {
+        return a.crosshairHit ? -1 : 1;
+      }
+      return a.distance - b.distance;
+    });
+
+    const winner = inZoneCandidates.length > 0 ? inZoneCandidates[0] : null;
+    const nextSecondaries = [];
+
+    for (let i = 1; i < inZoneCandidates.length; i++) {
+      nextSecondaries.push({
+        code: inZoneCandidates[i].code,
+        format: inZoneCandidates[i].format,
+        detectedAt: nowMs,
+        status: "secondary",
+        coordSpace: "video",
+        sourcePoints: inZoneCandidates[i].sourcePoints,
+        sourceWidth: sourceWidth,
+        sourceHeight: sourceHeight,
+      });
+    }
+
+    for (let i = 0; i < outOfZoneCandidates.length; i++) {
+      nextSecondaries.push({
+        code: outOfZoneCandidates[i].code,
+        format: outOfZoneCandidates[i].format,
+        detectedAt: nowMs,
+        status: "out-of-zone",
+        coordSpace: "video",
+        sourcePoints: outOfZoneCandidates[i].sourcePoints,
+        sourceWidth: sourceWidth,
+        sourceHeight: sourceHeight,
+      });
+    }
+
+    secondaryDetections = nextSecondaries;
+
+    if (winner) {
+      activeTargetDetection = {
+        code: winner.code,
+        format: winner.format,
+        detectedAt: nowMs,
+        coordSpace: "video",
+        sourcePoints: winner.sourcePoints,
+        sourceWidth: sourceWidth,
+        sourceHeight: sourceHeight,
+        isRealCorners: winner.isRealCorners,
+      };
+      renderOverlay();
+      updateShutterUi();
+
+      if (scanMode === SCAN_MODES.AUTO) {
+        registerCode(winner.code, winner.format, "camera");
+      }
+      return;
+    }
+
+    // 直前まで赤枠対象だったコードが枠外へ移動したことが確認できた場合は即座に解除する
+    if (activeTargetDetection) {
+      const movedOut = outOfZoneCandidates.some(function (item) {
+        return item.code === activeTargetDetection.code;
+      });
+      if (
+        movedOut ||
+        nowMs - activeTargetDetection.detectedAt > DETECTION_HOLD_MS
+      ) {
+        activeTargetDetection = null;
+      }
+    }
+
+    renderOverlay();
+    updateShutterUi();
+  }
+
+  function scheduleNextNativeDetect(sessionId) {
+    if (sessionId !== scanSessionId || !isScanning || activeBackend !== "native") {
+      return;
+    }
+    nativeDetectTimer = setTimeout(function () {
+      runNativeDetectStep(sessionId);
+    }, NATIVE_DETECT_INTERVAL_MS);
+  }
+
+  async function runNativeDetectStep(sessionId) {
+    if (
+      sessionId !== scanSessionId ||
+      !isScanning ||
+      isTransitioning ||
+      activeBackend !== "native" ||
+      !nativeDetector ||
+      !nativeVideoElement
+    ) {
+      return;
+    }
+
+    if (nativeDetectInFlight) {
+      scheduleNextNativeDetect(sessionId);
+      return;
+    }
+
+    const video = nativeVideoElement;
+    if (video.readyState < 2 || video.videoWidth <= 0 || video.videoHeight <= 0) {
+      scheduleNextNativeDetect(sessionId);
+      return;
+    }
+
+    nativeDetectInFlight = true;
+    const sourceW = video.videoWidth;
+    const sourceH = video.videoHeight;
+
+    try {
+      let detectInput = video;
+      if (nativeUseCanvasSource) {
+        if (!nativeOffscreenCanvas) {
+          nativeOffscreenCanvas = document.createElement("canvas");
+          nativeOffscreenCtx = nativeOffscreenCanvas.getContext("2d", {
+            willReadFrequently: true,
+          });
+        }
+        if (
+          nativeOffscreenCanvas.width !== sourceW ||
+          nativeOffscreenCanvas.height !== sourceH
+        ) {
+          nativeOffscreenCanvas.width = sourceW;
+          nativeOffscreenCanvas.height = sourceH;
+        }
+        nativeOffscreenCtx.drawImage(video, 0, 0, sourceW, sourceH);
+        detectInput = nativeOffscreenCanvas;
+      }
+
+      const barcodes = await nativeDetector.detect(detectInput);
+      if (sessionId !== scanSessionId || !isScanning || activeBackend !== "native") {
+        return;
+      }
+
+      nativeConsecutiveErrors = 0;
+      nativeHasSucceeded = true;
+      processNativeFrameDetections(barcodes, sourceW, sourceH);
+    } catch (err) {
+      if (sessionId !== scanSessionId || !isScanning || activeBackend !== "native") {
+        return;
+      }
+
+      const errName = err && err.name ? String(err.name) : "";
+      if (
+        !nativeUseCanvasSource &&
+        (errName === "NotSupportedError" || errName === "TypeError")
+      ) {
+        // video 直接入力に非対応な実装ではオフスクリーン canvas 経由に自動切替
+        nativeUseCanvasSource = true;
+      } else {
+        nativeConsecutiveErrors += 1;
+        if (!nativeHasSucceeded && nativeConsecutiveErrors >= 5) {
+          // 実行時に BarcodeDetector が継続失敗する場合は html5-qrcode へ安全にフォールバック
+          nativeDetectInFlight = false;
+          fallbackFromNativeToHtml5Qrcode(sessionId);
+          return;
+        }
+      }
+    } finally {
+      nativeDetectInFlight = false;
+    }
+
+    scheduleNextNativeDetect(sessionId);
+  }
+
+  async function fallbackFromNativeToHtml5Qrcode(failedSessionId) {
+    if (failedSessionId !== scanSessionId || isTransitioning) {
+      return;
+    }
+    isTransitioning = true;
+    scanSessionId += 1;
+    const nextSession = scanSessionId;
+
+    stopNativeStreamResources();
+    activeBackend = null;
+    isScanning = false;
+    activeTargetDetection = null;
+    secondaryDetections = [];
+    clearOverlayCanvas();
+
+    try {
+      await startHtml5QrcodeScanner(nextSession);
+    } catch (err) {
+      isScanning = false;
+      activeBackend = null;
+      updateCameraUiState("idle");
+      const described = describeCameraError(err);
+      showError(described.title, described.message);
+    } finally {
+      isTransitioning = false;
+      if (isScanning) {
+        syncOverlayLayout();
+        updateShutterUi();
+      }
+    }
+  }
+
+  async function startNativeScanner(detector, sessionId) {
+    const stream = await acquireNativeCameraStream();
+    if (sessionId !== scanSessionId) {
+      stream.getTracks().forEach(function (t) {
+        t.stop();
+      });
+      return;
+    }
+
+    applyBestEffortAutofocus(stream);
+
+    const video = document.createElement("video");
+    video.muted = true;
+    video.setAttribute("muted", "true");
+    video.playsInline = true;
+    video.setAttribute("playsinline", "true");
+    video.autoplay = true;
+    video.setAttribute("autoplay", "true");
+    video.srcObject = stream;
+
+    elements.reader.textContent = "";
+    elements.reader.appendChild(video);
+
+    nativeStream = stream;
+    nativeVideoElement = video;
+    nativeDetector = detector;
+    nativeUseCanvasSource = false;
+    nativeConsecutiveErrors = 0;
+    nativeHasSucceeded = false;
+
+    try {
+      await playVideoAndWaitReady(video);
+    } catch (playErr) {
+      stopNativeStreamResources();
+      throw playErr;
+    }
+
+    if (sessionId !== scanSessionId) {
+      stopNativeStreamResources();
+      return;
+    }
+
+    activeBackend = "native";
+    isScanning = true;
+    activeTargetDetection = null;
+    secondaryDetections = [];
+    attachVideoResizeObserver(video);
+    updateCameraUiState("active");
+    syncOverlayLayout();
+    refreshCameraList();
+    scheduleNextNativeDetect(sessionId);
+  }
+
+  // ---------------------------------------------------------------------------
+  // html5-qrcode フォールバックエンジン（iOS Safari / Firefox 等）
   // ---------------------------------------------------------------------------
 
   function getSupportedFormats() {
@@ -906,17 +2299,13 @@
     return {
       fps: 10,
       qrbox: function (viewfinderWidth, viewfinderHeight) {
-        const maxWidth = Math.max(50, viewfinderWidth - 16);
-        const maxHeight = Math.max(50, viewfinderHeight - 16);
-        const width = Math.max(50, Math.min(Math.floor(viewfinderWidth * 0.85), 360, maxWidth));
-        const height = Math.max(50, Math.min(Math.floor(viewfinderHeight * 0.65), 240, maxHeight));
-        return { width: width, height: height };
+        return computeTargetBoxDimensions(viewfinderWidth, viewfinderHeight);
       },
     };
   }
 
-  function onScanSuccess(decodedText, decodedResult) {
-    if (!isScanning || isTransitioning) {
+  function onHtml5QrcodeSuccess(decodedText, decodedResult) {
+    if (!isScanning || isTransitioning || activeBackend !== "html5-qrcode") {
       return;
     }
     const code = String(decodedText || "").trim();
@@ -924,18 +2313,82 @@
       return;
     }
     const format = extractFormatName(decodedResult);
-
-    if (scanMode === SCAN_MODES.SHUTTER) {
-      pendingDetection = {
-        code: code,
-        format: format,
-        detectedAt: Date.now(),
-      };
-      updateShutterUi();
-      return;
+    const nowMs = Date.now();
+    let metrics = overlayMetrics;
+    if (!metrics || !metrics.videoMetrics || !metrics.targetBox || metrics.videoMetrics.videoWidth === 0) {
+      metrics = syncOverlayLayout();
     }
 
-    registerCode(code, format, "camera");
+    // 防御的座標処理: html5-qrcode v2.3.8 は座標を返さないため通常は approx-target となるが、
+    // 座標情報が含まれていた場合は qrbox 切り抜き座標として変換し中央ゾーン判定も行う。
+    const extracted = extractPointsFromHtml5QrcodeResult(decodedResult);
+    if (extracted && metrics && metrics.targetBox) {
+      const qrW = metrics.targetBox.width;
+      const qrH = metrics.targetBox.height;
+      const projected = projectSourcePoints(
+        extracted.points,
+        "qrbox",
+        qrW,
+        qrH,
+        metrics
+      );
+      if (projected && projected.length >= 2) {
+        const stats = computePolygonStats(projected);
+        const centerInBox = isPointInRect(
+          stats.centerX,
+          stats.centerY,
+          metrics.targetBox
+        );
+        if (!centerInBox) {
+          secondaryDetections = [
+            {
+              code: code,
+              format: format,
+              detectedAt: nowMs,
+              status: "out-of-zone",
+              coordSpace: "qrbox",
+              sourcePoints: extracted.points,
+              sourceWidth: qrW,
+              sourceHeight: qrH,
+            },
+          ];
+          renderOverlay();
+          updateShutterUi();
+          return;
+        }
+        activeTargetDetection = {
+          code: code,
+          format: format,
+          detectedAt: nowMs,
+          coordSpace: "qrbox",
+          sourcePoints: extracted.points,
+          sourceWidth: qrW,
+          sourceHeight: qrH,
+          isRealCorners: extracted.isRealCorners,
+        };
+      }
+    } else {
+      // html5-qrcode v2.3.8 のスキャン対象は中央 qrbox 切り抜き領域のみのため、
+      // 近似として中央ターゲット枠内に赤枠を描画する
+      activeTargetDetection = {
+        code: code,
+        format: format,
+        detectedAt: nowMs,
+        coordSpace: "approx-target",
+        sourcePoints: null,
+        sourceWidth: 0,
+        sourceHeight: 0,
+        isRealCorners: false,
+      };
+    }
+
+    secondaryDetections = [];
+    renderOverlay();
+    updateShutterUi();
+
+    if (scanMode === SCAN_MODES.AUTO) {
+      registerCode(code, format, "camera");
+    }
   }
 
   function onScanFailure(_errorMessage) {
@@ -954,24 +2407,7 @@
 
   async function refreshCameraList() {
     try {
-      if (
-        typeof navigator === "undefined" ||
-        !navigator.mediaDevices ||
-        typeof navigator.mediaDevices.enumerateDevices !== "function"
-      ) {
-        return;
-      }
-      const devices = await navigator.mediaDevices.enumerateDevices();
-      const cameras = devices
-        .filter(function (device) {
-          return device.kind === "videoinput" && device.deviceId;
-        })
-        .map(function (device, index) {
-          return {
-            id: device.deviceId,
-            label: device.label || "カメラ " + (index + 1),
-          };
-        });
+      const cameras = await enumerateVideoCameras();
 
       if (cameras.length <= 1) {
         elements.cameraSelectWrap.classList.add("hidden");
@@ -1010,24 +2446,7 @@
     }
   }
 
-  async function startScanner() {
-    if (isScanning || isTransitioning) {
-      return;
-    }
-
-    ensureAudioContext();
-
-    const envCheck = checkCameraEnvironment();
-    if (!envCheck.ok) {
-      showError(envCheck.title, envCheck.message);
-      return;
-    }
-
-    clearError();
-    isTransitioning = true;
-    pendingDetection = null;
-    updateCameraUiState("starting");
-
+  async function startHtml5QrcodeScanner(sessionId) {
     const scanner = getScannerInstance();
     const scanConfig = getScanConfig();
     const cameraTarget = selectedCameraId
@@ -1035,10 +2454,28 @@
       : { facingMode: "environment" };
 
     try {
-      await scanner.start(cameraTarget, scanConfig, onScanSuccess, onScanFailure);
+      await scanner.start(
+        cameraTarget,
+        scanConfig,
+        onHtml5QrcodeSuccess,
+        onScanFailure
+      );
+      if (sessionId !== scanSessionId) {
+        try {
+          await scanner.stop();
+          scanner.clear();
+        } catch (_ignore) {
+          // 無視
+        }
+        return;
+      }
+      activeBackend = "html5-qrcode";
       isScanning = true;
-      pendingDetection = null;
+      activeTargetDetection = null;
+      secondaryDetections = [];
+      attachVideoResizeObserver(getActiveVideoElement());
       updateCameraUiState("active");
+      syncOverlayLayout();
       refreshCameraList();
     } catch (primaryErr) {
       // 背面カメラ制約で失敗した場合（前面カメラのみの端末など）は検出したカメラで再試行
@@ -1060,14 +2497,27 @@
             await scanner.start(
               fallbackCam.id,
               scanConfig,
-              onScanSuccess,
+              onHtml5QrcodeSuccess,
               onScanFailure
             );
+            if (sessionId !== scanSessionId) {
+              try {
+                await scanner.stop();
+                scanner.clear();
+              } catch (_ignore) {
+                // 無視
+              }
+              return;
+            }
             selectedCameraId = fallbackCam.id;
+            activeBackend = "html5-qrcode";
             isScanning = true;
-            pendingDetection = null;
+            activeTargetDetection = null;
+            secondaryDetections = [];
             startedFallback = true;
+            attachVideoResizeObserver(getActiveVideoElement());
             updateCameraUiState("active");
+            syncOverlayLayout();
             refreshCameraList();
           }
         } catch (_fallbackErr) {
@@ -1081,41 +2531,104 @@
         } catch (_clearErr) {
           // クリアエラーは無視
         }
-        isScanning = false;
-        pendingDetection = null;
-        updateCameraUiState("idle");
-        const described = describeCameraError(primaryErr);
-        showError(described.title, described.message);
+        throw primaryErr;
       }
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // 統合カメラ開始・停止制御
+  // ---------------------------------------------------------------------------
+
+  async function startScanner() {
+    if (isScanning || isTransitioning) {
+      return;
+    }
+
+    ensureAudioContext();
+
+    const envCheck = checkCameraEnvironment();
+    if (!envCheck.ok) {
+      showError(envCheck.title, envCheck.message);
+      return;
+    }
+
+    clearError();
+    isTransitioning = true;
+    scanSessionId += 1;
+    const currentSession = scanSessionId;
+    activeTargetDetection = null;
+    secondaryDetections = [];
+    updateCameraUiState("starting");
+
+    try {
+      const detector = await createNativeBarcodeDetector();
+      if (currentSession !== scanSessionId) {
+        return;
+      }
+
+      if (detector) {
+        await startNativeScanner(detector, currentSession);
+      } else {
+        await startHtml5QrcodeScanner(currentSession);
+      }
+    } catch (err) {
+      stopNativeStreamResources();
+      isScanning = false;
+      activeBackend = null;
+      activeTargetDetection = null;
+      secondaryDetections = [];
+      updateCameraUiState("idle");
+      const described = describeCameraError(err);
+      showError(described.title, described.message);
     } finally {
       isTransitioning = false;
+      if (isScanning) {
+        // isTransitioning 解除後にオーバーレイ・シャッター状態を最終同期
+        syncOverlayLayout();
+        updateShutterUi();
+      }
     }
   }
 
   async function stopScanner() {
-    if (!isScanning || isTransitioning || !html5Qrcode) {
+    if (!isScanning || isTransitioning) {
       return;
     }
 
     isTransitioning = true;
-    pendingDetection = null;
-    stopShutterPolling();
+    scanSessionId += 1;
+    activeTargetDetection = null;
+    secondaryDetections = [];
+    stopDetectionPolling();
+    clearOverlayCanvas();
     updateShutterUi();
     elements.btnStop.disabled = true;
 
+    const prevBackend = activeBackend;
+    activeBackend = null;
+
     try {
-      await html5Qrcode.stop();
-    } catch (_err) {
-      // 停止時の軽微なエラーは無視してUIをリセット
-    } finally {
-      try {
-        html5Qrcode.clear();
-      } catch (_clearErr) {
-        // クリアエラーは無視
+      if (prevBackend === "native") {
+        stopNativeStreamResources();
+      } else if (html5Qrcode) {
+        disconnectVideoResizeObserver();
+        try {
+          await html5Qrcode.stop();
+        } catch (_err) {
+          // 停止時の軽微なエラーは無視してUIをリセット
+        }
+        try {
+          html5Qrcode.clear();
+        } catch (_clearErr) {
+          // クリアエラーは無視
+        }
       }
+    } finally {
       isScanning = false;
       isTransitioning = false;
-      pendingDetection = null;
+      activeTargetDetection = null;
+      secondaryDetections = [];
       updateCameraUiState("idle");
     }
   }
@@ -1181,9 +2694,29 @@
     elements.btnExportCsv.addEventListener("click", exportCsv);
     elements.btnClearAll.addEventListener("click", clearAllRecords);
 
+    // 画面リサイズ・端末回転に追従して canvas サイズと座標変換を更新
+    window.addEventListener("resize", scheduleOverlaySync);
+    window.addEventListener("orientationchange", function () {
+      scheduleOverlaySync();
+      setTimeout(syncOverlayLayout, 250);
+    });
+
+    if (typeof window.ResizeObserver === "function" && elements.scannerViewport) {
+      viewportResizeObserver = new window.ResizeObserver(function () {
+        if (isScanning) {
+          syncOverlayLayout();
+        }
+      });
+      viewportResizeObserver.observe(elements.scannerViewport);
+    }
+
     window.addEventListener("pagehide", function () {
-      stopShutterPolling();
-      if (isScanning && html5Qrcode) {
+      scanSessionId += 1;
+      stopDetectionPolling();
+      if (activeBackend === "native") {
+        stopNativeStreamResources();
+      } else if (isScanning && html5Qrcode) {
+        disconnectVideoResizeObserver();
         try {
           html5Qrcode.stop().catch(function () {});
         } catch (_err) {
