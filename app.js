@@ -110,6 +110,12 @@
     SHUTTER: "shutter",
   };
 
+  const TABS = {
+    SCAN: "scan",
+    TABLE: "table",
+    MAC: "mac",
+  };
+
   // ネイティブ BarcodeDetector API で利用するバーコード形式
   const REQUESTED_BD_FORMATS = [
     "qr_code",
@@ -197,10 +203,38 @@
     btnClearAll: document.getElementById("btn-clear-all"),
     emptyState: document.getElementById("empty-state"),
     resultsList: document.getElementById("results-list"),
+    tabScan: document.getElementById("tab-scan"),
+    tabTable: document.getElementById("tab-table"),
+    tabMac: document.getElementById("tab-mac"),
+    tabBadgeTable: document.getElementById("tab-badge-table"),
+    tabBadgeMac: document.getElementById("tab-badge-mac"),
+    panelScan: document.getElementById("panel-scan"),
+    panelTable: document.getElementById("panel-table"),
+    panelMac: document.getElementById("panel-mac"),
+    tableCount: document.getElementById("table-count"),
+    btnCopyRecordsTable: document.getElementById("btn-copy-records-table"),
+    tableFeedback: document.getElementById("table-feedback"),
+    tableEmptyState: document.getElementById("table-empty-state"),
+    recordsTableWrapper: document.getElementById("records-table-wrapper"),
+    recordsTableBody: document.getElementById("records-table-body"),
+    macCount: document.getElementById("mac-count"),
+    btnCopyMacTable: document.getElementById("btn-copy-mac-table"),
+    btnExportMacCsv: document.getElementById("btn-export-mac-csv"),
+    macFeedback: document.getElementById("mac-feedback"),
+    macEmptyState: document.getElementById("mac-empty-state"),
+    macTableWrapper: document.getElementById("mac-table-wrapper"),
+    macTableBody: document.getElementById("mac-table-body"),
   };
 
   // アプリ状態
   let records = [];
+  let activeTab = TABS.SCAN;
+  let copyFeedbackTimers = {
+    tableBtn: null,
+    tableBanner: null,
+    macBtn: null,
+    macBanner: null,
+  };
   let html5Qrcode = null;
   let activeBackend = null; // "native" | "html5-qrcode" | null
   let isScanning = false;
@@ -653,11 +687,26 @@
     ctx.restore();
   }
 
+  function isScanPanelVisible() {
+    if (activeTab !== TABS.SCAN) {
+      return false;
+    }
+    if (elements.panelScan && elements.panelScan.classList.contains("hidden")) {
+      return false;
+    }
+    return true;
+  }
+
   function syncOverlayLayout() {
     const canvas = elements.scannerOverlay;
     if (!canvas || cameraUiState !== "active") {
       overlayMetrics = null;
       clearOverlayCanvas();
+      return null;
+    }
+
+    // タブ非表示中はサイズ 0 による破損を防ぐため、既存メトリクスを壊さずにスキップする
+    if (!isScanPanelVisible()) {
       return null;
     }
 
@@ -668,6 +717,12 @@
       return null;
     }
 
+    const video = getActiveVideoElement();
+    const videoMetrics = getVideoContentMetrics(video, canvasRect);
+    if (video && !videoMetrics) {
+      return null;
+    }
+
     const dpr = Math.min(window.devicePixelRatio || 1, 3);
     const backingW = Math.max(1, Math.round(cssWidth * dpr));
     const backingH = Math.max(1, Math.round(cssHeight * dpr));
@@ -675,9 +730,6 @@
       canvas.width = backingW;
       canvas.height = backingH;
     }
-
-    const video = getActiveVideoElement();
-    const videoMetrics = getVideoContentMetrics(video, canvasRect);
 
     // ターゲット枠は映像表示領域の中央に配置
     const refLeft = videoMetrics ? videoMetrics.renderLeft : 0;
@@ -726,7 +778,18 @@
     video.addEventListener("loadedmetadata", syncOverlayLayout);
     video.addEventListener("resize", syncOverlayLayout);
     if (typeof window.ResizeObserver === "function") {
-      videoResizeObserver = new window.ResizeObserver(function () {
+      videoResizeObserver = new window.ResizeObserver(function (entries) {
+        if (!isScanPanelVisible()) {
+          return;
+        }
+        const entry = entries && entries[0];
+        if (
+          entry &&
+          entry.contentRect &&
+          (entry.contentRect.width <= 0 || entry.contentRect.height <= 0)
+        ) {
+          return;
+        }
         syncOverlayLayout();
       });
       videoResizeObserver.observe(video);
@@ -1181,6 +1244,9 @@
     if (!canvas) {
       return;
     }
+    if (!isScanPanelVisible()) {
+      return;
+    }
     const ctx = canvas.getContext("2d");
     if (!ctx) {
       return;
@@ -1516,6 +1582,597 @@
     registerCode(active.code, active.format, "shutter");
   }
 
+  // ---------------------------------------------------------------------------
+  // タブ切替制御（カメラストリームを維持したまま CSS でパネル切替）
+  // ---------------------------------------------------------------------------
+
+  function setActiveTab(nextTab, options) {
+    let target = TABS.SCAN;
+    if (nextTab === TABS.TABLE) {
+      target = TABS.TABLE;
+    } else if (nextTab === TABS.MAC) {
+      target = TABS.MAC;
+    }
+
+    const tabEntries = [
+      { key: TABS.SCAN, btn: elements.tabScan, panel: elements.panelScan },
+      { key: TABS.TABLE, btn: elements.tabTable, panel: elements.panelTable },
+      { key: TABS.MAC, btn: elements.tabMac, panel: elements.panelMac },
+    ];
+
+    activeTab = target;
+
+    for (let i = 0; i < tabEntries.length; i++) {
+      const entry = tabEntries[i];
+      const isSelected = entry.key === target;
+      if (entry.btn) {
+        entry.btn.classList.toggle("is-active", isSelected);
+        entry.btn.setAttribute("aria-selected", String(isSelected));
+        entry.btn.tabIndex = isSelected ? 0 : -1;
+        if (isSelected && options && options.focus) {
+          entry.btn.focus();
+        }
+      }
+      if (entry.panel) {
+        entry.panel.classList.toggle("hidden", !isSelected);
+        entry.panel.hidden = !isSelected;
+      }
+    }
+
+    // スキャンタブ復帰時はカメラを再起動せず、非表示中にスキップされたオーバーレイ・レティクルを再計算
+    if (target === TABS.SCAN && (isScanning || cameraUiState === "active")) {
+      const video = getActiveVideoElement();
+      if (video && video.paused && video.srcObject) {
+        try {
+          const playPromise = video.play();
+          if (playPromise && typeof playPromise.catch === "function") {
+            playPromise.catch(function () {});
+          }
+        } catch (_playErr) {
+          // 再生復帰の軽微な例外は無視
+        }
+      }
+      syncOverlayLayout();
+      scheduleOverlaySync();
+      setTimeout(function () {
+        if (isScanPanelVisible() && (isScanning || cameraUiState === "active")) {
+          syncOverlayLayout();
+        }
+      }, 80);
+      updateShutterUi();
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // MAC アドレス抽出・集計・TSV / CSV 生成（純粋関数）
+  // ---------------------------------------------------------------------------
+
+  function isAsciiAlnum(ch) {
+    if (!ch) {
+      return false;
+    }
+    return /[0-9A-Za-z]/.test(ch);
+  }
+
+  function formatNormalizedMac(hex12) {
+    const upper = hex12.toUpperCase();
+    return (
+      upper.slice(0, 2) +
+      ":" +
+      upper.slice(2, 4) +
+      ":" +
+      upper.slice(4, 6) +
+      ":" +
+      upper.slice(6, 8) +
+      ":" +
+      upper.slice(8, 10) +
+      ":" +
+      upper.slice(10, 12)
+    );
+  }
+
+  function findBoundedPatternMatch(str, regex, options) {
+    regex.lastIndex = 0;
+    let match;
+    while ((match = regex.exec(str)) !== null) {
+      const start = match.index;
+      const end = start + match[0].length;
+      const prevChar = start > 0 ? str.charAt(start - 1) : "";
+      const nextChar = end < str.length ? str.charAt(end) : "";
+
+      // lookbehind を使わずに前後境界を確認（英数字の途中や13桁以上の16進列の一部を除外）
+      let valid = !isAsciiAlnum(prevChar) && !isAsciiAlnum(nextChar);
+
+      if (valid && options && options.separator && options.groupLen) {
+        const sep = options.separator;
+        const gLen = options.groupLen;
+        // 同一区切りでさらに16進グループが連続する文字列（例: 7オクテット・EUI-64）を除外
+        if (prevChar === sep && start >= gLen + 1) {
+          const beforeGroup = str.slice(start - 1 - gLen, start - 1);
+          const charBeforeGroup =
+            start - 1 - gLen > 0 ? str.charAt(start - 2 - gLen) : "";
+          if (
+            !isAsciiAlnum(charBeforeGroup) &&
+            /^[0-9A-Fa-f]+$/.test(beforeGroup)
+          ) {
+            valid = false;
+          }
+        }
+        if (valid && nextChar === sep && end + 1 + gLen <= str.length) {
+          const afterGroup = str.slice(end + 1, end + 1 + gLen);
+          const charAfterGroup =
+            end + 1 + gLen < str.length ? str.charAt(end + 1 + gLen) : "";
+          if (
+            !isAsciiAlnum(charAfterGroup) &&
+            /^[0-9A-Fa-f]+$/.test(afterGroup)
+          ) {
+            valid = false;
+          }
+        }
+      }
+
+      if (valid) {
+        return match[0];
+      }
+      regex.lastIndex = start + 1;
+    }
+    return null;
+  }
+
+  function extractMacAddress(value) {
+    if (typeof value !== "string" || value.length < 12) {
+      return null;
+    }
+
+    // 1. コロン区切り (AA:BB:CC:DD:EE:FF)
+    const colonMatch = findBoundedPatternMatch(
+      value,
+      /(?:[0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}/g,
+      { separator: ":", groupLen: 2 }
+    );
+    if (colonMatch) {
+      return formatNormalizedMac(colonMatch.replace(/:/g, ""));
+    }
+
+    // 2. ハイフン区切り (AA-BB-CC-DD-EE-FF)
+    const hyphenMatch = findBoundedPatternMatch(
+      value,
+      /(?:[0-9A-Fa-f]{2}-){5}[0-9A-Fa-f]{2}/g,
+      { separator: "-", groupLen: 2 }
+    );
+    if (hyphenMatch) {
+      return formatNormalizedMac(hyphenMatch.replace(/-/g, ""));
+    }
+
+    // 3. Cisco ドット区切り (aabb.ccdd.eeff)
+    const dotMatch = findBoundedPatternMatch(
+      value,
+      /(?:[0-9A-Fa-f]{4}\.){2}[0-9A-Fa-f]{4}/g,
+      { separator: ".", groupLen: 4 }
+    );
+    if (dotMatch) {
+      return formatNormalizedMac(dotMatch.replace(/\./g, ""));
+    }
+
+    // 4. 裸の12桁16進 (A85BF7C6DC22)
+    const bareMatch = findBoundedPatternMatch(value, /[0-9A-Fa-f]{12}/g, null);
+    if (bareMatch) {
+      return formatNormalizedMac(bareMatch);
+    }
+
+    return null;
+  }
+
+  function collectMacEntries(recordList) {
+    if (!Array.isArray(recordList) || recordList.length === 0) {
+      return [];
+    }
+
+    // records は新しい順（unshift）なので逆順に走査し、初出順（古い→新しい）で集計する
+    const entries = [];
+    const byMac = Object.create(null);
+
+    for (let i = recordList.length - 1; i >= 0; i--) {
+      const record = recordList[i];
+      if (!record || typeof record.code !== "string") {
+        continue;
+      }
+      const normalizedMac = extractMacAddress(record.code);
+      if (!normalizedMac) {
+        continue;
+      }
+
+      const dupCount =
+        typeof record.duplicateCount === "number" && record.duplicateCount > 0
+          ? record.duplicateCount
+          : 0;
+      const contribution = 1 + dupCount;
+
+      if (byMac[normalizedMac]) {
+        byMac[normalizedMac].count += contribution;
+        if (record.id) {
+          byMac[normalizedMac].recordIds.push(record.id);
+        }
+      } else {
+        const entry = {
+          mac: normalizedMac,
+          originalValue: record.code,
+          format: record.format || "UNKNOWN",
+          timestamp: record.timestamp || "",
+          count: contribution,
+          recordIds: record.id ? [record.id] : [],
+        };
+        byMac[normalizedMac] = entry;
+        entries.push(entry);
+      }
+    }
+
+    return entries;
+  }
+
+  function sanitizeTsvField(value) {
+    return String(value == null ? "" : value).replace(/\r\n|[\t\r\n]/g, " ");
+  }
+
+  function buildRecordsTsv(recordList) {
+    if (!Array.isArray(recordList) || recordList.length === 0) {
+      return "";
+    }
+    const lines = ["日時\tコード\t形式\t重複回数"];
+    // 一覧表と同じくスキャン順（古い→新しい）で出力し、操作列は除外する
+    for (let i = recordList.length - 1; i >= 0; i--) {
+      const record = recordList[i];
+      if (!record) {
+        continue;
+      }
+      const dupCount =
+        typeof record.duplicateCount === "number" && record.duplicateCount > 0
+          ? record.duplicateCount
+          : 0;
+      lines.push(
+        [
+          sanitizeTsvField(record.timestamp),
+          sanitizeTsvField(record.code),
+          sanitizeTsvField(getFormatLabel(record.format)),
+          String(dupCount),
+        ].join("\t")
+      );
+    }
+    return lines.join("\n");
+  }
+
+  function buildMacTsv(macEntries) {
+    if (!Array.isArray(macEntries) || macEntries.length === 0) {
+      return "";
+    }
+    const lines = ["MACアドレス\t元の値\t形式\t日時\t回数"];
+    for (let i = 0; i < macEntries.length; i++) {
+      const entry = macEntries[i];
+      if (!entry) {
+        continue;
+      }
+      lines.push(
+        [
+          sanitizeTsvField(entry.mac),
+          sanitizeTsvField(entry.originalValue),
+          sanitizeTsvField(getFormatLabel(entry.format)),
+          sanitizeTsvField(entry.timestamp),
+          String(entry.count),
+        ].join("\t")
+      );
+    }
+    return lines.join("\n");
+  }
+
+  function buildMacCsv(macEntries) {
+    if (!Array.isArray(macEntries) || macEntries.length === 0) {
+      return "";
+    }
+    const lines = ["mac_address,original_value,format,timestamp,count"];
+    for (let i = 0; i < macEntries.length; i++) {
+      const entry = macEntries[i];
+      if (!entry) {
+        continue;
+      }
+      lines.push(
+        [
+          escapeCsvField(entry.mac),
+          escapeCsvField(entry.originalValue),
+          escapeCsvField(entry.format),
+          escapeCsvField(entry.timestamp),
+          escapeCsvField(entry.count),
+        ].join(",")
+      );
+    }
+    return "\uFEFF" + lines.join("\r\n") + "\r\n";
+  }
+
+  // ---------------------------------------------------------------------------
+  // 一覧表・MACアドレス表の描画とクリップボードコピー
+  // ---------------------------------------------------------------------------
+
+  function renderRecordsTable() {
+    if (!elements.recordsTableBody) {
+      return;
+    }
+    const count = records.length;
+    const isEmpty = count === 0;
+
+    if (elements.tableCount) {
+      elements.tableCount.textContent = count + "件";
+    }
+    if (elements.tableEmptyState) {
+      elements.tableEmptyState.classList.toggle("hidden", !isEmpty);
+    }
+    if (elements.recordsTableWrapper) {
+      elements.recordsTableWrapper.classList.toggle("hidden", isEmpty);
+    }
+    if (elements.btnCopyRecordsTable) {
+      elements.btnCopyRecordsTable.disabled = isEmpty;
+    }
+
+    elements.recordsTableBody.textContent = "";
+    if (isEmpty) {
+      return;
+    }
+
+    const fragment = document.createDocumentFragment();
+    // スキャン順（古い→新しい）で表示
+    for (let i = records.length - 1; i >= 0; i--) {
+      const record = records[i];
+      const tr = document.createElement("tr");
+      tr.dataset.recordId = record.id;
+
+      const tdTime = document.createElement("td");
+      tdTime.className = "cell-time";
+      tdTime.textContent = record.timestamp;
+      tr.appendChild(tdTime);
+
+      const tdCode = document.createElement("td");
+      tdCode.className = "cell-code";
+      tdCode.textContent = record.code;
+      tr.appendChild(tdCode);
+
+      const tdFormat = document.createElement("td");
+      tdFormat.className = "cell-format";
+      tdFormat.textContent = getFormatLabel(record.format);
+      tr.appendChild(tdFormat);
+
+      const dupCount =
+        typeof record.duplicateCount === "number" && record.duplicateCount > 0
+          ? record.duplicateCount
+          : 0;
+      const tdDup = document.createElement("td");
+      tdDup.className = "cell-num" + (dupCount > 0 ? " cell-dup-nonzero" : "");
+      tdDup.textContent = String(dupCount);
+      tr.appendChild(tdDup);
+
+      const tdAction = document.createElement("td");
+      tdAction.className = "cell-action";
+      const delBtn = document.createElement("button");
+      delBtn.type = "button";
+      delBtn.className = "btn btn-table-delete";
+      delBtn.dataset.deleteId = record.id;
+      delBtn.textContent = "削除";
+      delBtn.setAttribute("aria-label", "コード " + record.code + " を削除");
+      tdAction.appendChild(delBtn);
+      tr.appendChild(tdAction);
+
+      fragment.appendChild(tr);
+    }
+
+    elements.recordsTableBody.appendChild(fragment);
+  }
+
+  function renderMacTable(macEntries) {
+    if (!elements.macTableBody) {
+      return;
+    }
+    const list = Array.isArray(macEntries) ? macEntries : [];
+    const count = list.length;
+    const isEmpty = count === 0;
+
+    if (elements.macCount) {
+      elements.macCount.textContent = count + "件";
+    }
+    if (elements.macEmptyState) {
+      elements.macEmptyState.classList.toggle("hidden", !isEmpty);
+    }
+    if (elements.macTableWrapper) {
+      elements.macTableWrapper.classList.toggle("hidden", isEmpty);
+    }
+    if (elements.btnCopyMacTable) {
+      elements.btnCopyMacTable.disabled = isEmpty;
+    }
+    if (elements.btnExportMacCsv) {
+      elements.btnExportMacCsv.disabled = isEmpty;
+    }
+
+    elements.macTableBody.textContent = "";
+    if (isEmpty) {
+      return;
+    }
+
+    const fragment = document.createDocumentFragment();
+    for (let i = 0; i < list.length; i++) {
+      const entry = list[i];
+      const tr = document.createElement("tr");
+      tr.dataset.mac = entry.mac;
+
+      const tdMac = document.createElement("td");
+      tdMac.className = "cell-mac";
+      tdMac.textContent = entry.mac;
+      tr.appendChild(tdMac);
+
+      const tdOrig = document.createElement("td");
+      tdOrig.className = "cell-code";
+      tdOrig.textContent = entry.originalValue;
+      tr.appendChild(tdOrig);
+
+      const tdFormat = document.createElement("td");
+      tdFormat.className = "cell-format";
+      tdFormat.textContent = getFormatLabel(entry.format);
+      tr.appendChild(tdFormat);
+
+      const tdTime = document.createElement("td");
+      tdTime.className = "cell-time";
+      tdTime.textContent = entry.timestamp;
+      tr.appendChild(tdTime);
+
+      const tdCount = document.createElement("td");
+      tdCount.className = "cell-num";
+      tdCount.textContent = String(entry.count);
+      tr.appendChild(tdCount);
+
+      const tdAction = document.createElement("td");
+      tdAction.className = "cell-action";
+      const delBtn = document.createElement("button");
+      delBtn.type = "button";
+      delBtn.className = "btn btn-table-delete";
+      delBtn.dataset.deleteMac = entry.mac;
+      delBtn.textContent = "削除";
+      delBtn.title = "このMACアドレスを持つ元レコードを削除";
+      delBtn.setAttribute(
+        "aria-label",
+        "MACアドレス " + entry.mac + " の元レコードを削除"
+      );
+      tdAction.appendChild(delBtn);
+      tr.appendChild(tdAction);
+
+      fragment.appendChild(tr);
+    }
+
+    elements.macTableBody.appendChild(fragment);
+  }
+
+  function fallbackCopyText(text) {
+    const textarea = document.createElement("textarea");
+    textarea.value = text;
+    textarea.setAttribute("readonly", "");
+    textarea.style.position = "fixed";
+    textarea.style.top = "-9999px";
+    textarea.style.left = "-9999px";
+    textarea.style.opacity = "0";
+    document.body.appendChild(textarea);
+
+    const selection = document.getSelection ? document.getSelection() : null;
+    const prevRange =
+      selection && selection.rangeCount > 0 ? selection.getRangeAt(0) : null;
+
+    textarea.focus();
+    textarea.select();
+    try {
+      textarea.setSelectionRange(0, textarea.value.length);
+    } catch (_rangeErr) {
+      // 非対応ブラウザは無視
+    }
+
+    let copied = false;
+    try {
+      copied = document.execCommand("copy");
+    } catch (_copyErr) {
+      copied = false;
+    }
+
+    document.body.removeChild(textarea);
+    if (selection && prevRange) {
+      try {
+        selection.removeAllRanges();
+        selection.addRange(prevRange);
+      } catch (_restoreErr) {
+        // 選択復元失敗は無視
+      }
+    }
+    return Boolean(copied);
+  }
+
+  async function copyTextToClipboard(text) {
+    if (
+      typeof navigator !== "undefined" &&
+      navigator.clipboard &&
+      typeof navigator.clipboard.writeText === "function"
+    ) {
+      try {
+        await navigator.clipboard.writeText(text);
+        return true;
+      } catch (_err) {
+        // 権限拒否や非セキュアコンテキスト時は execCommand へフォールバック
+      }
+    }
+    return fallbackCopyText(text);
+  }
+
+  function showCopyFeedback(kind, success, message) {
+    const isMac = kind === "mac";
+    const btn = isMac ? elements.btnCopyMacTable : elements.btnCopyRecordsTable;
+    const banner = isMac ? elements.macFeedback : elements.tableFeedback;
+    const btnTimerKey = isMac ? "macBtn" : "tableBtn";
+    const bannerTimerKey = isMac ? "macBanner" : "tableBanner";
+
+    if (btn) {
+      if (copyFeedbackTimers[btnTimerKey]) {
+        clearTimeout(copyFeedbackTimers[btnTimerKey]);
+      }
+      btn.classList.remove("btn-copy-success", "btn-copy-error");
+      btn.classList.add(success ? "btn-copy-success" : "btn-copy-error");
+      btn.textContent = success ? "コピーしました" : "コピー失敗";
+      copyFeedbackTimers[btnTimerKey] = setTimeout(function () {
+        btn.classList.remove("btn-copy-success", "btn-copy-error");
+        btn.textContent = "表をコピー";
+        copyFeedbackTimers[btnTimerKey] = null;
+      }, 2000);
+    }
+
+    if (banner) {
+      if (copyFeedbackTimers[bannerTimerKey]) {
+        clearTimeout(copyFeedbackTimers[bannerTimerKey]);
+      }
+      banner.className =
+        "copy-feedback " +
+        (success ? "copy-feedback-success" : "copy-feedback-error");
+      banner.textContent = message;
+      copyFeedbackTimers[bannerTimerKey] = setTimeout(function () {
+        banner.classList.add("hidden");
+        copyFeedbackTimers[bannerTimerKey] = null;
+      }, 3500);
+    }
+  }
+
+  async function handleCopyRecordsTable() {
+    if (records.length === 0) {
+      return;
+    }
+    const tsv = buildRecordsTsv(records);
+    const ok = await copyTextToClipboard(tsv);
+    showCopyFeedback(
+      "table",
+      ok,
+      ok
+        ? "一覧表（" +
+            records.length +
+            "件）をタブ区切り（TSV）でコピーしました。Excel や Google スプレッドシートに貼り付けできます。"
+        : "クリップボードへのコピーに失敗しました。表のテキストを選択して手動でコピーしてください。"
+    );
+  }
+
+  async function handleCopyMacTable() {
+    const macEntries = collectMacEntries(records);
+    if (macEntries.length === 0) {
+      return;
+    }
+    const tsv = buildMacTsv(macEntries);
+    const ok = await copyTextToClipboard(tsv);
+    showCopyFeedback(
+      "mac",
+      ok,
+      ok
+        ? "MACアドレス一覧（" +
+            macEntries.length +
+            "件）をタブ区切り（TSV）でコピーしました。Excel や Google スプレッドシートに貼り付けできます。"
+        : "クリップボードへのコピーに失敗しました。表のテキストを選択して手動でコピーしてください。"
+    );
+  }
+
   function renderRecords() {
     const count = records.length;
     elements.totalCount.textContent = String(count);
@@ -1597,6 +2254,17 @@
 
     elements.resultsList.appendChild(fragment);
     highlightRecordId = null;
+
+    // 一覧表・MACアドレス表・タブ件数バッジを単一状態 records から同期再描画
+    const macEntries = collectMacEntries(records);
+    if (elements.tabBadgeTable) {
+      elements.tabBadgeTable.textContent = String(count);
+    }
+    if (elements.tabBadgeMac) {
+      elements.tabBadgeMac.textContent = String(macEntries.length);
+    }
+    renderRecordsTable();
+    renderMacTable(macEntries);
   }
 
   // ---------------------------------------------------------------------------
@@ -1686,6 +2354,32 @@
     renderRecords();
   }
 
+  function deleteRecordsByMac(normalizedMac) {
+    if (!normalizedMac) {
+      return;
+    }
+    const deletedCodes = [];
+    const remaining = [];
+    for (let i = 0; i < records.length; i++) {
+      const rec = records[i];
+      if (extractMacAddress(rec.code) === normalizedMac) {
+        deletedCodes.push(rec.code);
+      } else {
+        remaining.push(rec);
+      }
+    }
+    if (deletedCodes.length === 0) {
+      return;
+    }
+    records = remaining;
+    if (lastDetectedCode && deletedCodes.indexOf(lastDetectedCode) !== -1) {
+      lastDetectedCode = null;
+      lastDetectedAt = 0;
+    }
+    saveRecords();
+    renderRecords();
+  }
+
   function clearAllRecords() {
     if (records.length === 0) {
       return;
@@ -1718,6 +2412,22 @@
     return str;
   }
 
+  function downloadCsvContent(csvContent, filename) {
+    const blob = new Blob([csvContent], { type: "text/csv;charset=utf-8;" });
+    const url = URL.createObjectURL(blob);
+
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = filename;
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+
+    setTimeout(function () {
+      URL.revokeObjectURL(url);
+    }, 1000);
+  }
+
   function exportCsv() {
     if (records.length === 0) {
       return;
@@ -1734,19 +2444,22 @@
     });
 
     const csvContent = "\uFEFF" + lines.join("\r\n") + "\r\n";
-    const blob = new Blob([csvContent], { type: "text/csv;charset=utf-8;" });
-    const url = URL.createObjectURL(blob);
+    downloadCsvContent(
+      csvContent,
+      "barcode-scans-" + formatFilenameTimestamp(new Date()) + ".csv"
+    );
+  }
 
-    const link = document.createElement("a");
-    link.href = url;
-    link.download = "barcode-scans-" + formatFilenameTimestamp(new Date()) + ".csv";
-    document.body.appendChild(link);
-    link.click();
-    document.body.removeChild(link);
-
-    setTimeout(function () {
-      URL.revokeObjectURL(url);
-    }, 1000);
+  function exportMacCsv() {
+    const macEntries = collectMacEntries(records);
+    if (macEntries.length === 0) {
+      return;
+    }
+    const csvContent = buildMacCsv(macEntries);
+    downloadCsvContent(
+      csvContent,
+      "mac-addresses-" + formatFilenameTimestamp(new Date()) + ".csv"
+    );
   }
 
   // ---------------------------------------------------------------------------
@@ -4905,6 +5618,37 @@
   // ---------------------------------------------------------------------------
 
   function bindEvents() {
+    const tabButtons = [
+      { key: TABS.SCAN, el: elements.tabScan },
+      { key: TABS.TABLE, el: elements.tabTable },
+      { key: TABS.MAC, el: elements.tabMac },
+    ];
+    for (let i = 0; i < tabButtons.length; i++) {
+      const item = tabButtons[i];
+      if (!item.el) {
+        continue;
+      }
+      item.el.addEventListener("click", function () {
+        setActiveTab(item.key);
+      });
+      item.el.addEventListener("keydown", function (event) {
+        let nextIndex = -1;
+        if (event.key === "ArrowRight") {
+          nextIndex = (i + 1) % tabButtons.length;
+        } else if (event.key === "ArrowLeft") {
+          nextIndex = (i - 1 + tabButtons.length) % tabButtons.length;
+        } else if (event.key === "Home") {
+          nextIndex = 0;
+        } else if (event.key === "End") {
+          nextIndex = tabButtons.length - 1;
+        }
+        if (nextIndex !== -1) {
+          event.preventDefault();
+          setActiveTab(tabButtons[nextIndex].key, { focus: true });
+        }
+      });
+    }
+
     elements.btnDismissError.addEventListener("click", clearError);
 
     elements.btnModeAuto.addEventListener("click", function () {
@@ -4985,6 +5729,42 @@
       deleteRecordById(target.dataset.deleteId);
     });
 
+    if (elements.recordsTableBody) {
+      elements.recordsTableBody.addEventListener("click", function (event) {
+        const target = event.target.closest("[data-delete-id]");
+        if (!target) {
+          return;
+        }
+        deleteRecordById(target.dataset.deleteId);
+      });
+    }
+
+    if (elements.macTableBody) {
+      elements.macTableBody.addEventListener("click", function (event) {
+        const target = event.target.closest("[data-delete-mac]");
+        if (!target) {
+          return;
+        }
+        deleteRecordsByMac(target.dataset.deleteMac);
+      });
+    }
+
+    if (elements.btnCopyRecordsTable) {
+      elements.btnCopyRecordsTable.addEventListener("click", function () {
+        handleCopyRecordsTable();
+      });
+    }
+
+    if (elements.btnCopyMacTable) {
+      elements.btnCopyMacTable.addEventListener("click", function () {
+        handleCopyMacTable();
+      });
+    }
+
+    if (elements.btnExportMacCsv) {
+      elements.btnExportMacCsv.addEventListener("click", exportMacCsv);
+    }
+
     elements.btnExportCsv.addEventListener("click", exportCsv);
     elements.btnClearAll.addEventListener("click", clearAllRecords);
 
@@ -4996,10 +5776,19 @@
     });
 
     if (typeof window.ResizeObserver === "function" && elements.scannerViewport) {
-      viewportResizeObserver = new window.ResizeObserver(function () {
-        if (isScanning) {
-          syncOverlayLayout();
+      viewportResizeObserver = new window.ResizeObserver(function (entries) {
+        if (!isScanning || !isScanPanelVisible()) {
+          return;
         }
+        const entry = entries && entries[0];
+        if (
+          entry &&
+          entry.contentRect &&
+          (entry.contentRect.width <= 0 || entry.contentRect.height <= 0)
+        ) {
+          return;
+        }
+        syncOverlayLayout();
       });
       viewportResizeObserver.observe(elements.scannerViewport);
     }
@@ -5024,8 +5813,18 @@
     });
   }
 
+  // 内部検証・自動テスト用フック（純粋関数のみ公開・画面UIには非表示）
+  window.__barcodeScannerTestHooks = {
+    extractMacAddress: extractMacAddress,
+    collectMacEntries: collectMacEntries,
+    buildRecordsTsv: buildRecordsTsv,
+    buildMacTsv: buildMacTsv,
+    buildMacCsv: buildMacCsv,
+  };
+
   function init() {
     records = loadRecords();
+    setActiveTab(TABS.SCAN);
     renderRecords();
     resetScanStats("idle");
     setScanMode(loadScanMode(), { persist: false, force: true });

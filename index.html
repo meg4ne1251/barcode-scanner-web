@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <meta name="theme-color" content="#1d4ed8">
   <title>バーコード / QR スキャナー</title>
-  <link rel="stylesheet" href="./style.css?v=6">
+  <link rel="stylesheet" href="./style.css?v=7">
 </head>
 <body>
   <div class="app">
@@ -22,6 +22,48 @@
     </header>
 
     <main class="app-main">
+      <!-- タブ切替ナビゲーション -->
+      <div class="tab-bar" role="tablist" aria-label="表示切替">
+        <button
+          type="button"
+          id="tab-scan"
+          class="tab-btn is-active"
+          role="tab"
+          aria-selected="true"
+          aria-controls="panel-scan"
+          tabindex="0"
+          data-tab="scan"
+        >
+          <span class="tab-btn-label">スキャン</span>
+        </button>
+        <button
+          type="button"
+          id="tab-table"
+          class="tab-btn"
+          role="tab"
+          aria-selected="false"
+          aria-controls="panel-table"
+          tabindex="-1"
+          data-tab="table"
+        >
+          <span class="tab-btn-label">一覧表</span>
+          <span id="tab-badge-table" class="tab-badge">0</span>
+        </button>
+        <button
+          type="button"
+          id="tab-mac"
+          class="tab-btn"
+          role="tab"
+          aria-selected="false"
+          aria-controls="panel-mac"
+          tabindex="-1"
+          data-tab="mac"
+        >
+          <span class="tab-btn-label">MACアドレス</span>
+          <span id="tab-badge-mac" class="tab-badge">0</span>
+        </button>
+      </div>
+
       <!-- エラー・環境警告バナー -->
       <section id="error-banner" class="alert alert-error hidden" role="alert" aria-live="assertive">
         <div class="alert-body">
@@ -31,6 +73,8 @@
         <button type="button" id="btn-dismiss-error" class="alert-close" aria-label="エラー表示を閉じる">×</button>
       </section>
 
+      <!-- スキャンタブパネル -->
+      <div id="panel-scan" class="tab-panel" role="tabpanel" aria-labelledby="tab-scan">
       <!-- カメラスキャナーセクション -->
       <section class="card scanner-card" aria-labelledby="scanner-heading">
         <div class="card-header">
@@ -233,6 +277,85 @@
 
         <ul id="results-list" class="results-list" aria-label="スキャン結果一覧"></ul>
       </section>
+      </div>
+
+      <!-- 一覧表タブパネル -->
+      <div id="panel-table" class="tab-panel hidden" role="tabpanel" aria-labelledby="tab-table" hidden>
+        <section class="card table-card" aria-labelledby="table-heading">
+          <div class="card-header table-card-header">
+            <div class="results-title-group">
+              <h2 id="table-heading" class="card-title">スキャン一覧表</h2>
+              <span id="table-count" class="results-count">0件</span>
+            </div>
+            <div class="results-actions">
+              <button type="button" id="btn-copy-records-table" class="btn btn-primary btn-sm" disabled>表をコピー</button>
+            </div>
+          </div>
+
+          <div id="table-feedback" class="copy-feedback hidden" role="status" aria-live="polite"></div>
+
+          <p id="table-empty-state" class="empty-state">
+            まだスキャン結果がありません。<br>
+            「スキャン」タブからコードを読み取るか、手入力で追加してください。
+          </p>
+
+          <div id="records-table-wrapper" class="table-wrapper hidden">
+            <table id="records-table" class="data-table">
+              <thead>
+                <tr>
+                  <th scope="col">日時</th>
+                  <th scope="col">コード</th>
+                  <th scope="col">形式</th>
+                  <th scope="col" class="col-num">重複回数</th>
+                  <th scope="col" class="col-action">操作</th>
+                </tr>
+              </thead>
+              <tbody id="records-table-body"></tbody>
+            </table>
+          </div>
+          <p class="table-note">※ スキャン順（古い→新しい）で表示します。「表をコピー」で Excel や Google スプレッドシートに貼り付けできるタブ区切り（TSV）形式でコピーします。</p>
+        </section>
+      </div>
+
+      <!-- MACアドレスタブパネル -->
+      <div id="panel-mac" class="tab-panel hidden" role="tabpanel" aria-labelledby="tab-mac" hidden>
+        <section class="card mac-card" aria-labelledby="mac-heading">
+          <div class="card-header table-card-header">
+            <div class="results-title-group">
+              <h2 id="mac-heading" class="card-title">MACアドレス一覧</h2>
+              <span id="mac-count" class="results-count">0件</span>
+            </div>
+            <div class="results-actions">
+              <button type="button" id="btn-copy-mac-table" class="btn btn-primary btn-sm" disabled>表をコピー</button>
+              <button type="button" id="btn-export-mac-csv" class="btn btn-success btn-sm" disabled>CSVダウンロード</button>
+            </div>
+          </div>
+
+          <div id="mac-feedback" class="copy-feedback hidden" role="status" aria-live="polite"></div>
+
+          <p id="mac-empty-state" class="empty-state">
+            MACアドレスとして認識できるコードはまだありません。<br>
+            「スキャン」タブで MAC アドレスを含むバーコード・QRコードを読み取ると自動で抽出されます。
+          </p>
+
+          <div id="mac-table-wrapper" class="table-wrapper hidden">
+            <table id="mac-table" class="data-table">
+              <thead>
+                <tr>
+                  <th scope="col">MACアドレス</th>
+                  <th scope="col">元の値</th>
+                  <th scope="col">形式</th>
+                  <th scope="col">日時</th>
+                  <th scope="col" class="col-num">回数</th>
+                  <th scope="col" class="col-action">操作</th>
+                </tr>
+              </thead>
+              <tbody id="mac-table-body"></tbody>
+            </table>
+          </div>
+          <p class="table-note">※ コロン・ハイフン・Ciscoドット・12桁16進（埋め込み含む）を自動検出し、AA:BB:CC:DD:EE:FF 形式で重複排除します（初出順）。行の削除はその MAC アドレスを持つ元レコードをすべて削除します。</p>
+        </section>
+      </div>
     </main>
 
     <footer class="app-footer">
@@ -242,6 +365,6 @@
   </div>
 
   <script src="./vendor/html5-qrcode.min.js"></script>
-  <script src="./app.js?v=6"></script>
+  <script src="./app.js?v=7"></script>
 </body>
 </html>

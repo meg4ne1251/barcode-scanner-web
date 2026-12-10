@@ -172,6 +172,89 @@ body {
   gap: 14px;
 }
 
+/* タブナビゲーション */
+.tab-bar {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 4px;
+  padding: 4px;
+  background-color: var(--surface);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius);
+  box-shadow: var(--shadow);
+}
+
+.tab-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  min-height: 46px;
+  min-width: 0;
+  padding: 8px 6px;
+  border: 1px solid transparent;
+  border-radius: var(--radius-sm);
+  background-color: transparent;
+  color: var(--text-muted);
+  font-family: inherit;
+  font-size: 0.88rem;
+  font-weight: 700;
+  line-height: 1.2;
+  cursor: pointer;
+  touch-action: manipulation;
+  transition: background-color 0.15s ease, color 0.15s ease, box-shadow 0.15s ease;
+}
+
+.tab-btn:hover:not(.is-active) {
+  color: var(--text);
+  background-color: var(--surface-muted);
+}
+
+.tab-btn.is-active {
+  background-color: var(--primary);
+  color: var(--primary-text);
+  box-shadow: 0 1px 3px rgba(15, 23, 42, 0.2);
+}
+
+.tab-btn:focus-visible {
+  outline: 2px solid var(--primary);
+  outline-offset: 2px;
+}
+
+.tab-btn-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.tab-badge {
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 20px;
+  height: 20px;
+  padding: 0 6px;
+  border-radius: 999px;
+  background-color: var(--secondary-bg);
+  color: var(--secondary-text);
+  font-size: 0.72rem;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  line-height: 1;
+}
+
+.tab-btn.is-active .tab-badge {
+  background-color: rgba(255, 255, 255, 0.22);
+  color: #ffffff;
+}
+
+.tab-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
 /* カード共通 */
 .card {
   background-color: var(--surface);
@@ -1148,6 +1231,161 @@ body {
 .btn-delete-item:hover {
   background-color: var(--danger-bg);
   border-color: var(--danger-border);
+}
+
+/* スプレッドシート表・MACアドレス表 */
+.table-card-header {
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
+.copy-feedback {
+  margin-bottom: 10px;
+  padding: 8px 12px;
+  border-radius: var(--radius-sm);
+  border: 1px solid transparent;
+  font-size: 0.82rem;
+  font-weight: 600;
+  line-height: 1.45;
+}
+
+.copy-feedback-success {
+  background-color: var(--success-bg);
+  border-color: var(--success-border);
+  color: var(--success-text);
+}
+
+.copy-feedback-error {
+  background-color: var(--danger-bg);
+  border-color: var(--danger-border);
+  color: var(--danger-text);
+}
+
+.btn.btn-copy-success {
+  background-color: var(--success);
+  border-color: var(--success);
+  color: #ffffff;
+}
+
+.btn.btn-copy-error {
+  background-color: var(--danger);
+  border-color: var(--danger);
+  color: #ffffff;
+}
+
+.table-wrapper {
+  width: 100%;
+  overflow-x: auto;
+  -webkit-overflow-scrolling: touch;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  background-color: var(--surface);
+}
+
+.data-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 0.84rem;
+  line-height: 1.45;
+  user-select: text;
+  -webkit-user-select: text;
+}
+
+.data-table thead th {
+  padding: 9px 10px;
+  background-color: var(--surface-muted);
+  color: var(--text-muted);
+  font-size: 0.78rem;
+  font-weight: 700;
+  text-align: left;
+  white-space: nowrap;
+  border-bottom: 1px solid var(--border);
+}
+
+.data-table tbody td {
+  padding: 8px 10px;
+  border-bottom: 1px solid var(--border-subtle);
+  vertical-align: middle;
+  color: var(--text);
+}
+
+.data-table tbody tr:last-child td {
+  border-bottom: none;
+}
+
+.data-table tbody tr:nth-child(even) {
+  background-color: var(--surface-muted);
+}
+
+.data-table th.col-num,
+.data-table td.cell-num {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.data-table th.col-action,
+.data-table td.cell-action {
+  text-align: center;
+  white-space: nowrap;
+  width: 1%;
+}
+
+.data-table td.cell-time {
+  white-space: nowrap;
+  font-size: 0.78rem;
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.data-table td.cell-code {
+  font-family: var(--font-mono);
+  font-weight: 600;
+  word-break: break-all;
+  min-width: 130px;
+  max-width: 260px;
+}
+
+.data-table td.cell-mac {
+  font-family: var(--font-mono);
+  font-weight: 700;
+  white-space: nowrap;
+  letter-spacing: 0.02em;
+}
+
+.data-table td.cell-format {
+  white-space: nowrap;
+  font-size: 0.8rem;
+}
+
+.data-table td.cell-dup-nonzero {
+  font-weight: 700;
+  color: var(--warning-text);
+}
+
+.btn-table-delete {
+  min-height: 28px;
+  padding: 3px 8px;
+  font-size: 0.74rem;
+  font-weight: 700;
+  border-radius: 6px;
+  background-color: transparent;
+  border: 1px solid var(--border);
+  color: var(--danger);
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.btn-table-delete:hover {
+  background-color: var(--danger-bg);
+  border-color: var(--danger-border);
+}
+
+.table-note {
+  margin: 10px 0 0;
+  font-size: 0.75rem;
+  color: var(--text-muted);
+  line-height: 1.5;
 }
 
 /* フッター */
