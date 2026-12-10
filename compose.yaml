@@ -1,0 +1,7 @@
+services:
+  barcode-scanner:
+    build: .
+    container_name: barcode-scanner-web
+    restart: unless-stopped
+    ports:
+      - "8080:80"
