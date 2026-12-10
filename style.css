@@ -276,6 +276,50 @@ body {
   color: var(--success-text);
 }
 
+/* スキャンモード切替 */
+.mode-switcher {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 4px;
+  padding: 4px;
+  margin-bottom: 12px;
+  background-color: var(--surface-muted);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+}
+
+.mode-btn {
+  min-height: 46px;
+  padding: 8px 12px;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  background-color: transparent;
+  color: var(--text-muted);
+  font-family: inherit;
+  font-size: 0.92rem;
+  font-weight: 700;
+  cursor: pointer;
+  touch-action: manipulation;
+  transition: background-color 0.15s ease, color 0.15s ease, box-shadow 0.15s ease;
+}
+
+.mode-btn:hover:not(.is-active) {
+  color: var(--text);
+  background-color: var(--secondary-bg);
+}
+
+.mode-btn.is-active {
+  background-color: var(--primary);
+  color: var(--primary-text);
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.16);
+}
+
+.mode-btn:focus-visible,
+.btn:focus-visible {
+  outline: 2px solid var(--primary);
+  outline-offset: 2px;
+}
+
 /* スキャナービューポート */
 .scanner-viewport {
   position: relative;
@@ -286,6 +330,11 @@ body {
   overflow: hidden;
   border: 3px solid transparent;
   transition: border-color 0.2s ease, box-shadow 0.2s ease;
+}
+
+.scanner-viewport.is-detecting {
+  border-color: var(--success);
+  box-shadow: 0 0 0 2px rgba(34, 197, 94, 0.28);
 }
 
 .scanner-viewport.flash-success {
@@ -334,6 +383,123 @@ body {
   margin: 0;
   font-size: 0.875rem;
   line-height: 1.5;
+}
+
+/* シャッター操作エリア */
+.shutter-panel {
+  margin-top: 12px;
+  padding: 12px;
+  background-color: var(--surface-muted);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  transition: border-color 0.15s ease, background-color 0.15s ease;
+}
+
+.shutter-panel[data-detected="true"] {
+  border-color: var(--success-border);
+  background-color: var(--success-bg);
+}
+
+.shutter-status-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 26px;
+}
+
+.shutter-status-badge {
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  font-size: 0.75rem;
+  font-weight: 700;
+  padding: 2px 9px;
+  border-radius: 999px;
+  background-color: var(--secondary-bg);
+  color: var(--secondary-text);
+  white-space: nowrap;
+}
+
+.shutter-panel[data-detected="true"] .shutter-status-badge {
+  background-color: var(--success);
+  color: #ffffff;
+}
+
+.shutter-preview {
+  flex: 1;
+  min-width: 0;
+  font-size: 0.85rem;
+  color: var(--text-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.shutter-panel[data-detected="true"] .shutter-preview {
+  font-family: var(--font-mono);
+  font-weight: 700;
+  color: var(--success-text);
+}
+
+.btn.btn-shutter {
+  width: 100%;
+  min-height: 60px;
+  padding: 14px 18px;
+  font-size: 1.02rem;
+  border-radius: 10px;
+  background-color: var(--secondary-bg);
+  color: var(--secondary-text);
+  border-color: var(--border);
+  white-space: normal;
+  text-align: center;
+  transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease, box-shadow 0.15s ease, transform 0.08s ease;
+}
+
+.btn.btn-shutter:disabled {
+  opacity: 0.65;
+  cursor: not-allowed;
+}
+
+.btn.btn-shutter.is-detected {
+  background-color: var(--success);
+  border-color: var(--success-hover);
+  color: #ffffff;
+  box-shadow: 0 3px 10px rgba(21, 128, 61, 0.28);
+}
+
+.btn.btn-shutter.is-detected:hover:not(:disabled) {
+  background-color: var(--success-hover);
+}
+
+.btn.btn-shutter.is-detected:active:not(:disabled) {
+  transform: scale(0.985);
+}
+
+.shutter-btn-icon {
+  position: relative;
+  flex-shrink: 0;
+  width: 22px;
+  height: 22px;
+  border-radius: 50%;
+  border: 2.5px solid currentColor;
+}
+
+.shutter-btn-icon::after {
+  content: "";
+  position: absolute;
+  inset: 3px;
+  border-radius: 50%;
+  background-color: currentColor;
+  opacity: 0.35;
+  transition: opacity 0.15s ease, transform 0.15s ease;
+}
+
+.btn-shutter.is-detected .shutter-btn-icon::after {
+  opacity: 1;
+  transform: scale(1.05);
 }
 
 /* スキャナー操作ボタン */

@@ -38,6 +38,28 @@
           <span id="camera-state-badge" class="status-pill status-idle">停止中</span>
         </div>
 
+        <!-- スキャンモード切替 -->
+        <div class="mode-switcher" role="group" aria-label="スキャンモード切替">
+          <button
+            type="button"
+            id="btn-mode-auto"
+            class="mode-btn is-active"
+            data-mode="auto"
+            aria-pressed="true"
+          >
+            自動スキャン
+          </button>
+          <button
+            type="button"
+            id="btn-mode-shutter"
+            class="mode-btn"
+            data-mode="shutter"
+            aria-pressed="false"
+          >
+            シャッター
+          </button>
+        </div>
+
         <div id="scanner-viewport" class="scanner-viewport" data-state="idle">
           <div id="reader" class="scanner-reader"></div>
           <div id="scanner-placeholder" class="scanner-placeholder">
@@ -56,6 +78,23 @@
             </div>
             <p class="scanner-placeholder-text">「カメラ開始」を押してコードをかざしてください</p>
           </div>
+        </div>
+
+        <!-- シャッター操作エリア（シャッターモード時のみ表示） -->
+        <div id="shutter-panel" class="shutter-panel hidden" data-detected="false">
+          <div class="shutter-status-row" aria-live="polite">
+            <span id="shutter-status-badge" class="shutter-status-badge">停止中</span>
+            <span id="shutter-preview" class="shutter-preview">「カメラ開始」を押してコードをかざしてください</span>
+          </div>
+          <button
+            type="button"
+            id="btn-shutter"
+            class="btn btn-shutter"
+            disabled
+          >
+            <span class="shutter-btn-icon" aria-hidden="true"></span>
+            <span id="shutter-btn-label" class="shutter-btn-label">シャッター（カメラ停止中）</span>
+          </button>
         </div>
 
         <div class="scanner-controls">

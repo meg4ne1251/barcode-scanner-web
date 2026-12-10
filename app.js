@@ -2,7 +2,15 @@
   "use strict";
 
   const STORAGE_KEY = "barcode_scanner_records_v1";
+  const MODE_STORAGE_KEY = "barcode_scanner_mode_v1";
   const DEBOUNCE_MS = 2000;
+  const SHUTTER_HOLD_MS = 1500;
+  const SHUTTER_POLL_INTERVAL_MS = 150;
+
+  const SCAN_MODES = {
+    AUTO: "auto",
+    SHUTTER: "shutter",
+  };
 
   const FORMAT_LABELS = {
     QR_CODE: "QRコード",
@@ -24,7 +32,14 @@
     errorMessage: document.getElementById("error-message"),
     btnDismissError: document.getElementById("btn-dismiss-error"),
     cameraStateBadge: document.getElementById("camera-state-badge"),
+    btnModeAuto: document.getElementById("btn-mode-auto"),
+    btnModeShutter: document.getElementById("btn-mode-shutter"),
     scannerViewport: document.getElementById("scanner-viewport"),
+    shutterPanel: document.getElementById("shutter-panel"),
+    shutterStatusBadge: document.getElementById("shutter-status-badge"),
+    shutterPreview: document.getElementById("shutter-preview"),
+    btnShutter: document.getElementById("btn-shutter"),
+    shutterBtnLabel: document.getElementById("shutter-btn-label"),
     btnStart: document.getElementById("btn-start"),
     btnStop: document.getElementById("btn-stop"),
     cameraSelectWrap: document.getElementById("camera-select-wrap"),
@@ -48,7 +63,12 @@
   let html5Qrcode = null;
   let isScanning = false;
   let isTransitioning = false;
+  let cameraUiState = "idle";
   let selectedCameraId = "";
+  let scanMode = SCAN_MODES.AUTO;
+  let pendingDetection = null;
+  let shutterPollTimer = null;
+  let lastShutterUiSignature = "";
   let lastDetectedCode = null;
   let lastDetectedAt = 0;
   let flashTimer = null;
@@ -172,6 +192,26 @@
         "データの保存に失敗しました",
         "ブラウザのストレージ容量が不足しているか、プライベートブラウズ等の制限により保存できません。"
       );
+    }
+  }
+
+  function loadScanMode() {
+    try {
+      const saved = window.localStorage.getItem(MODE_STORAGE_KEY);
+      if (saved === SCAN_MODES.SHUTTER || saved === SCAN_MODES.AUTO) {
+        return saved;
+      }
+      return SCAN_MODES.AUTO;
+    } catch (_err) {
+      return SCAN_MODES.AUTO;
+    }
+  }
+
+  function saveScanMode(mode) {
+    try {
+      window.localStorage.setItem(MODE_STORAGE_KEY, mode);
+    } catch (_err) {
+      // ストレージ制限時はメモリ上のモード状態のみ維持
     }
   }
 
@@ -301,6 +341,7 @@
 
   function updateCameraUiState(state) {
     // state: "idle" | "starting" | "active"
+    cameraUiState = state;
     elements.scannerViewport.dataset.state = state;
     elements.cameraStateBadge.className = "status-pill";
 
@@ -323,6 +364,156 @@
       elements.btnStart.disabled = false;
       elements.btnStop.disabled = true;
     }
+
+    syncShutterPolling();
+    updateShutterUi();
+  }
+
+  // ---------------------------------------------------------------------------
+  // スキャンモード・シャッター制御
+  // ---------------------------------------------------------------------------
+
+  function getActivePendingDetection(nowMs) {
+    if (
+      !isScanning ||
+      isTransitioning ||
+      scanMode !== SCAN_MODES.SHUTTER ||
+      !pendingDetection
+    ) {
+      return null;
+    }
+    const currentMs = typeof nowMs === "number" ? nowMs : Date.now();
+    if (currentMs - pendingDetection.detectedAt > SHUTTER_HOLD_MS) {
+      return null;
+    }
+    return pendingDetection;
+  }
+
+  function clearPendingDetection() {
+    pendingDetection = null;
+    updateShutterUi();
+  }
+
+  function startShutterPolling() {
+    if (shutterPollTimer !== null) {
+      return;
+    }
+    shutterPollTimer = setInterval(function () {
+      if (pendingDetection && !getActivePendingDetection()) {
+        pendingDetection = null;
+      }
+      updateShutterUi();
+    }, SHUTTER_POLL_INTERVAL_MS);
+  }
+
+  function stopShutterPolling() {
+    if (shutterPollTimer !== null) {
+      clearInterval(shutterPollTimer);
+      shutterPollTimer = null;
+    }
+  }
+
+  function syncShutterPolling() {
+    if (isScanning && scanMode === SCAN_MODES.SHUTTER) {
+      startShutterPolling();
+    } else {
+      stopShutterPolling();
+    }
+  }
+
+  function updateModeUi() {
+    const isShutter = scanMode === SCAN_MODES.SHUTTER;
+
+    elements.btnModeAuto.classList.toggle("is-active", !isShutter);
+    elements.btnModeAuto.setAttribute("aria-pressed", String(!isShutter));
+
+    elements.btnModeShutter.classList.toggle("is-active", isShutter);
+    elements.btnModeShutter.setAttribute("aria-pressed", String(isShutter));
+
+    elements.shutterPanel.classList.toggle("hidden", !isShutter);
+  }
+
+  function updateShutterUi() {
+    const isShutter = scanMode === SCAN_MODES.SHUTTER;
+    const active = getActivePendingDetection();
+
+    let state = "waiting";
+    if (!isShutter) {
+      state = "hidden";
+    } else if (!isScanning) {
+      state = cameraUiState === "starting" ? "starting" : "idle";
+    } else if (active) {
+      state = "detected";
+    }
+
+    const signature =
+      state + "|" + (active ? active.code + "|" + active.format : "");
+    if (signature === lastShutterUiSignature) {
+      return;
+    }
+    lastShutterUiSignature = signature;
+
+    const isDetected = state === "detected";
+    elements.shutterPanel.dataset.detected = isDetected ? "true" : "false";
+    elements.scannerViewport.classList.toggle("is-detecting", isDetected);
+    elements.btnShutter.classList.toggle("is-detected", isDetected);
+    elements.btnShutter.disabled = !isDetected;
+
+    if (state === "detected") {
+      const previewText = active.code + "（" + getFormatLabel(active.format) + "）";
+      elements.shutterStatusBadge.textContent = "検出中";
+      elements.shutterPreview.textContent = previewText;
+      elements.shutterPreview.title = previewText;
+      elements.shutterBtnLabel.textContent = "検出中・シャッターで登録";
+    } else if (state === "starting") {
+      elements.shutterStatusBadge.textContent = "起動中";
+      elements.shutterPreview.textContent = "カメラを起動しています...";
+      elements.shutterPreview.title = "";
+      elements.shutterBtnLabel.textContent = "シャッター（起動中...）";
+    } else if (state === "waiting") {
+      elements.shutterStatusBadge.textContent = "未検出";
+      elements.shutterPreview.textContent = "コードを枠内にかざしてください";
+      elements.shutterPreview.title = "";
+      elements.shutterBtnLabel.textContent = "シャッター（コード未検出）";
+    } else {
+      elements.shutterStatusBadge.textContent = "停止中";
+      elements.shutterPreview.textContent = "「カメラ開始」を押してコードをかざしてください";
+      elements.shutterPreview.title = "";
+      elements.shutterBtnLabel.textContent = "シャッター（カメラ停止中）";
+    }
+  }
+
+  function setScanMode(nextMode, options) {
+    const normalized =
+      nextMode === SCAN_MODES.SHUTTER ? SCAN_MODES.SHUTTER : SCAN_MODES.AUTO;
+    const shouldPersist = !options || options.persist !== false;
+    const force = Boolean(options && options.force);
+
+    if (!force && normalized === scanMode) {
+      return;
+    }
+
+    scanMode = normalized;
+    if (shouldPersist) {
+      saveScanMode(scanMode);
+    }
+
+    pendingDetection = null;
+    updateModeUi();
+    syncShutterPolling();
+    updateShutterUi();
+  }
+
+  function handleShutterCapture() {
+    ensureAudioContext();
+
+    const active = getActivePendingDetection();
+    if (!active) {
+      clearPendingDetection();
+      return;
+    }
+
+    registerCode(active.code, active.format, "shutter");
   }
 
   function renderRecords() {
@@ -419,7 +610,8 @@
     }
 
     const nowMs = Date.now();
-    // カメラからの同一コード連続読み取りをデバウンス
+    // 自動スキャンモード（source === "camera"）のみ同一コード連続読み取りをデバウンス
+    // シャッター押下（source === "shutter"）はデバウンスを回避し、重複チェックのみ通す
     if (source === "camera") {
       if (code === lastDetectedCode && nowMs - lastDetectedAt < DEBOUNCE_MS) {
         return;
@@ -441,7 +633,7 @@
       renderRecords();
 
       triggerDuplicateFeedback();
-      if (source === "camera") {
+      if (source === "camera" || source === "shutter") {
         flashViewport("duplicate");
       }
       showScanFeedback(
@@ -466,7 +658,7 @@
     renderRecords();
 
     triggerSuccessFeedback();
-    if (source === "camera") {
+    if (source === "camera" || source === "shutter") {
       flashViewport("success");
     }
     showScanFeedback(
@@ -724,8 +916,26 @@
   }
 
   function onScanSuccess(decodedText, decodedResult) {
+    if (!isScanning || isTransitioning) {
+      return;
+    }
+    const code = String(decodedText || "").trim();
+    if (!code) {
+      return;
+    }
     const format = extractFormatName(decodedResult);
-    registerCode(decodedText, format, "camera");
+
+    if (scanMode === SCAN_MODES.SHUTTER) {
+      pendingDetection = {
+        code: code,
+        format: format,
+        detectedAt: Date.now(),
+      };
+      updateShutterUi();
+      return;
+    }
+
+    registerCode(code, format, "camera");
   }
 
   function onScanFailure(_errorMessage) {
@@ -815,6 +1025,7 @@
 
     clearError();
     isTransitioning = true;
+    pendingDetection = null;
     updateCameraUiState("starting");
 
     const scanner = getScannerInstance();
@@ -826,6 +1037,7 @@
     try {
       await scanner.start(cameraTarget, scanConfig, onScanSuccess, onScanFailure);
       isScanning = true;
+      pendingDetection = null;
       updateCameraUiState("active");
       refreshCameraList();
     } catch (primaryErr) {
@@ -853,6 +1065,7 @@
             );
             selectedCameraId = fallbackCam.id;
             isScanning = true;
+            pendingDetection = null;
             startedFallback = true;
             updateCameraUiState("active");
             refreshCameraList();
@@ -869,6 +1082,7 @@
           // クリアエラーは無視
         }
         isScanning = false;
+        pendingDetection = null;
         updateCameraUiState("idle");
         const described = describeCameraError(primaryErr);
         showError(described.title, described.message);
@@ -884,6 +1098,9 @@
     }
 
     isTransitioning = true;
+    pendingDetection = null;
+    stopShutterPolling();
+    updateShutterUi();
     elements.btnStop.disabled = true;
 
     try {
@@ -898,6 +1115,7 @@
       }
       isScanning = false;
       isTransitioning = false;
+      pendingDetection = null;
       updateCameraUiState("idle");
     }
   }
@@ -908,6 +1126,16 @@
 
   function bindEvents() {
     elements.btnDismissError.addEventListener("click", clearError);
+
+    elements.btnModeAuto.addEventListener("click", function () {
+      setScanMode(SCAN_MODES.AUTO);
+    });
+
+    elements.btnModeShutter.addEventListener("click", function () {
+      setScanMode(SCAN_MODES.SHUTTER);
+    });
+
+    elements.btnShutter.addEventListener("click", handleShutterCapture);
 
     elements.btnStart.addEventListener("click", function () {
       startScanner();
@@ -954,6 +1182,7 @@
     elements.btnClearAll.addEventListener("click", clearAllRecords);
 
     window.addEventListener("pagehide", function () {
+      stopShutterPolling();
       if (isScanning && html5Qrcode) {
         try {
           html5Qrcode.stop().catch(function () {});
@@ -967,6 +1196,7 @@
   function init() {
     records = loadRecords();
     renderRecords();
+    setScanMode(loadScanMode(), { persist: false, force: true });
     updateCameraUiState("idle");
     bindEvents();
 
