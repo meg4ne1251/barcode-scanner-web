@@ -521,6 +521,66 @@ body {
   display: none;
 }
 
+/* トーチ（ライト）切替ボタン */
+.torch-btn {
+  position: absolute;
+  top: 10px;
+  right: 10px;
+  z-index: 4;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-height: 36px;
+  padding: 6px 12px;
+  border: 1px solid rgba(255, 255, 255, 0.32);
+  border-radius: 999px;
+  background-color: rgba(15, 23, 42, 0.78);
+  color: #f8fafc;
+  font-family: inherit;
+  font-size: 0.78rem;
+  font-weight: 700;
+  line-height: 1;
+  cursor: pointer;
+  touch-action: manipulation;
+  backdrop-filter: blur(4px);
+  -webkit-backdrop-filter: blur(4px);
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.35);
+  transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease, opacity 0.15s ease;
+}
+
+.torch-btn:hover:not(:disabled) {
+  background-color: rgba(30, 41, 59, 0.9);
+}
+
+.torch-btn.is-on {
+  background-color: #f59e0b;
+  border-color: #fde68a;
+  color: #1e293b;
+}
+
+.torch-btn.is-on:hover:not(:disabled) {
+  background-color: #d97706;
+  color: #ffffff;
+}
+
+.torch-btn:disabled {
+  opacity: 0.65;
+  cursor: wait;
+}
+
+.torch-btn:focus-visible {
+  outline: 2px solid #ffffff;
+  outline-offset: 2px;
+}
+
+.torch-btn-icon {
+  flex-shrink: 0;
+}
+
+.scanner-viewport:not([data-state="active"]) .torch-btn {
+  display: none;
+}
+
 .scanner-placeholder {
   position: absolute;
   inset: 0;

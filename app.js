@@ -11,8 +11,23 @@
   const SECONDARY_HOLD_MS = 350;
   // 検出有効期限の監視・オーバーレイ再描画のポーリング間隔
   const DETECTION_POLL_INTERVAL_MS = 80;
-  // ネイティブ BarcodeDetector の検出間隔（約12fps）
-  const NATIVE_DETECT_INTERVAL_MS = 80;
+  // ネイティブ BarcodeDetector の1サイクル間隔（全フレーム＋中央強化クロップの2パスで合計最大10fps）
+  const NATIVE_DETECT_CYCLE_MS = 200;
+  // 処理時間が長い端末でもメインスレッドを塞がないための最小待機時間
+  const NATIVE_DETECT_MIN_DELAY_MS = 25;
+  // カメラ取得時の段階的解像度プロファイル（2560x1440 → 1920x1080 → 1280x720 → 解像度制約なし）
+  const CAMERA_RESOLUTION_PROFILES = [
+    { width: 2560, height: 1440 },
+    { width: 1920, height: 1080 },
+    { width: 1280, height: 720 },
+    null,
+  ];
+  // 扁平コード向け強化検出パス（中央クロップ＋アップスケール）のパラメータ
+  const ENHANCED_CROP_MIN_WIDTH_RATIO = 0.8;
+  const ENHANCED_CROP_MAX_WIDTH_RATIO = 0.9;
+  const ENHANCED_CROP_MIN_HEIGHT_RATIO = 0.3;
+  const ENHANCED_CROP_MAX_HEIGHT_RATIO = 0.5;
+  const ENHANCED_MAX_CANVAS_EDGE = 4096;
 
   const SCAN_MODES = {
     AUTO: "auto",
@@ -78,6 +93,8 @@
     scannerReticle: document.getElementById("scanner-reticle"),
     scannerTargetBox: document.getElementById("scanner-target-box"),
     scannerOverlay: document.getElementById("scanner-overlay"),
+    btnTorch: document.getElementById("btn-torch"),
+    torchBtnLabel: document.getElementById("torch-btn-label"),
     shutterPanel: document.getElementById("shutter-panel"),
     shutterStatusBadge: document.getElementById("shutter-status-badge"),
     shutterPreview: document.getElementById("shutter-preview"),
@@ -118,11 +135,18 @@
   let nativeVideoElement = null;
   let nativeOffscreenCanvas = null;
   let nativeOffscreenCtx = null;
+  let nativeEnhancedCanvas = null;
+  let nativeEnhancedCtx = null;
   let nativeUseCanvasSource = false;
   let nativeDetectTimer = null;
   let nativeDetectInFlight = false;
   let nativeConsecutiveErrors = 0;
   let nativeHasSucceeded = false;
+
+  // トーチ（フラッシュライト）制御状態
+  let torchSupported = false;
+  let torchEnabled = false;
+  let torchBusy = false;
 
   // 赤枠表示・シャッタープレビュー共通の検出状態（単一ソース）
   let activeTargetDetection = null;
@@ -1216,6 +1240,7 @@
       clearOverlayCanvas();
     }
     updateShutterUi();
+    updateTorchUi();
   }
 
   // ---------------------------------------------------------------------------
@@ -1759,49 +1784,75 @@
       });
   }
 
-  async function acquireNativeCameraStream() {
-    const primaryVideoConstraints = selectedCameraId
-      ? {
-          deviceId: { exact: selectedCameraId },
-          width: { ideal: 1280 },
-          height: { ideal: 720 },
-        }
-      : {
-          facingMode: { ideal: "environment" },
-          width: { ideal: 1280 },
-          height: { ideal: 720 },
-        };
+  function isPermissionOrSecurityCameraError(err) {
+    const name = err && typeof err === "object" && err.name ? String(err.name) : "";
+    const rawMsg =
+      err && typeof err === "object" && err.message
+        ? String(err.message)
+        : String(err || "");
+    const combined = (name + " " + rawMsg).toLowerCase();
+    return (
+      name === "NotAllowedError" ||
+      name === "PermissionDeniedError" ||
+      name === "SecurityError" ||
+      combined.includes("notallowederror") ||
+      combined.includes("permission denied") ||
+      combined.includes("permission dismissed") ||
+      combined.includes("secure context") ||
+      combined.includes("only secure origins")
+    );
+  }
 
-    try {
-      return await navigator.mediaDevices.getUserMedia({
-        audio: false,
-        video: primaryVideoConstraints,
-      });
-    } catch (primaryErr) {
-      const errName = primaryErr && primaryErr.name ? String(primaryErr.name) : "";
-      const errText = String(primaryErr || "").toLowerCase();
-      const canRetrySimple =
-        errName === "OverconstrainedError" ||
-        errName === "ConstraintNotSatisfiedError" ||
-        errName === "NotFoundError" ||
-        errText.includes("overconstrained") ||
-        errText.includes("requested device not found");
+  function buildVideoConstraints(baseConstraint, resolutionProfile) {
+    const constraints = Object.assign({}, baseConstraint);
+    if (resolutionProfile) {
+      constraints.width = { ideal: resolutionProfile.width };
+      constraints.height = { ideal: resolutionProfile.height };
+    }
+    return constraints;
+  }
 
-      if (!canRetrySimple) {
-        throw primaryErr;
+  async function acquireNativeCameraStream(sessionId) {
+    const baseConstraint = selectedCameraId
+      ? { deviceId: { exact: selectedCameraId } }
+      : { facingMode: { ideal: "environment" } };
+
+    let lastErr = null;
+
+    // 1. 段階的解像度フォールバック: 2560x1440 → 1920x1080 → 1280x720 → 解像度制約なし
+    for (let i = 0; i < CAMERA_RESOLUTION_PROFILES.length; i++) {
+      if (typeof sessionId === "number" && sessionId !== scanSessionId) {
+        return null;
       }
-
-      if (selectedCameraId) {
+      const videoConstraints = buildVideoConstraints(
+        baseConstraint,
+        CAMERA_RESOLUTION_PROFILES[i]
+      );
+      try {
         return await navigator.mediaDevices.getUserMedia({
           audio: false,
-          video: { deviceId: { exact: selectedCameraId } },
+          video: videoConstraints,
         });
+      } catch (err) {
+        lastErr = err;
+        if (isPermissionOrSecurityCameraError(err)) {
+          throw err;
+        }
       }
+    }
 
+    // 2. facingMode 指定（カメラ未固定）で失敗した場合、列挙した背面優先カメラで再試行
+    if (!selectedCameraId) {
+      if (typeof sessionId === "number" && sessionId !== scanSessionId) {
+        return null;
+      }
       try {
         const cameras = await enumerateVideoCameras();
         const fallbackCam = pickPreferredCamera(cameras);
         if (fallbackCam) {
+          if (typeof sessionId === "number" && sessionId !== scanSessionId) {
+            return null;
+          }
           const stream = await navigator.mediaDevices.getUserMedia({
             audio: false,
             video: { deviceId: { exact: fallbackCam.id } },
@@ -1809,14 +1860,30 @@
           selectedCameraId = fallbackCam.id;
           return stream;
         }
-      } catch (_enumErr) {
-        // 最後のフォールバックとして制約なしの video: true を試行
+      } catch (enumErr) {
+        if (isPermissionOrSecurityCameraError(enumErr)) {
+          throw enumErr;
+        }
+        lastErr = enumErr;
       }
+    }
 
-      return await navigator.mediaDevices.getUserMedia({
+    if (typeof sessionId === "number" && sessionId !== scanSessionId) {
+      return null;
+    }
+
+    // 3. 最終フォールバック: 完全に制約なし（video: true）
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({
         audio: false,
         video: true,
       });
+      if (selectedCameraId) {
+        selectedCameraId = "";
+      }
+      return stream;
+    } catch (unconstrainedErr) {
+      throw lastErr || unconstrainedErr;
     }
   }
 
@@ -1839,6 +1906,137 @@
       }
     } catch (_err) {
       // 非対応端末は無視
+    }
+  }
+
+  function getActiveVideoTrack() {
+    if (nativeStream && typeof nativeStream.getVideoTracks === "function") {
+      const tracks = nativeStream.getVideoTracks();
+      if (tracks && tracks.length > 0 && tracks[0].readyState === "live") {
+        return tracks[0];
+      }
+    }
+    const video = getActiveVideoElement();
+    if (
+      video &&
+      video.srcObject &&
+      typeof video.srcObject.getVideoTracks === "function"
+    ) {
+      const tracks = video.srcObject.getVideoTracks();
+      if (tracks && tracks.length > 0 && tracks[0].readyState === "live") {
+        return tracks[0];
+      }
+    }
+    return null;
+  }
+
+  function isTorchSupportedOnTrack(track) {
+    if (
+      !track ||
+      typeof track.getCapabilities !== "function" ||
+      typeof track.applyConstraints !== "function"
+    ) {
+      return false;
+    }
+    try {
+      const caps = track.getCapabilities();
+      if (!caps) {
+        return false;
+      }
+      if (caps.torch === true) {
+        return true;
+      }
+      if (Array.isArray(caps.torch) && caps.torch.indexOf(true) !== -1) {
+        return true;
+      }
+      return false;
+    } catch (_err) {
+      return false;
+    }
+  }
+
+  function updateTorchUi() {
+    if (!elements.btnTorch) {
+      return;
+    }
+    const visible = Boolean(isScanning && cameraUiState === "active" && torchSupported);
+    elements.btnTorch.classList.toggle("hidden", !visible);
+    elements.btnTorch.classList.toggle("is-on", visible && torchEnabled);
+    elements.btnTorch.setAttribute("aria-pressed", String(Boolean(visible && torchEnabled)));
+    elements.btnTorch.disabled = !visible || torchBusy;
+    if (elements.torchBtnLabel) {
+      elements.torchBtnLabel.textContent = torchEnabled ? "ライト ON" : "ライト OFF";
+    }
+  }
+
+  function resetTorchState() {
+    torchSupported = false;
+    torchEnabled = false;
+    torchBusy = false;
+    updateTorchUi();
+  }
+
+  function turnOffTorchBestEffort() {
+    if (!torchEnabled) {
+      return;
+    }
+    try {
+      const track = getActiveVideoTrack();
+      if (track && typeof track.applyConstraints === "function") {
+        track
+          .applyConstraints({ advanced: [{ torch: false }] })
+          .catch(function () {});
+      }
+    } catch (_err) {
+      // 停止時のトーチ消灯エラーは無視
+    }
+    torchEnabled = false;
+  }
+
+  function syncTorchCapability() {
+    const track = getActiveVideoTrack();
+    if (!isScanning || !isTorchSupportedOnTrack(track)) {
+      resetTorchState();
+      return;
+    }
+    torchSupported = true;
+    torchBusy = false;
+    try {
+      const settings =
+        typeof track.getSettings === "function" ? track.getSettings() : null;
+      torchEnabled = Boolean(settings && settings.torch === true);
+    } catch (_err) {
+      torchEnabled = false;
+    }
+    updateTorchUi();
+  }
+
+  async function toggleTorch() {
+    if (!isScanning || isTransitioning || !torchSupported || torchBusy) {
+      return;
+    }
+    const track = getActiveVideoTrack();
+    if (!isTorchSupportedOnTrack(track)) {
+      resetTorchState();
+      return;
+    }
+
+    const nextState = !torchEnabled;
+    torchBusy = true;
+    updateTorchUi();
+
+    try {
+      await track.applyConstraints({ advanced: [{ torch: nextState }] });
+      torchEnabled = nextState;
+    } catch (_err) {
+      showScanFeedback(
+        "info",
+        "ライトを切り替えられませんでした",
+        "この端末またはカメラではライト制御が制限されている可能性があります。"
+      );
+    } finally {
+      torchBusy = false;
+      updateTorchUi();
     }
   }
 
@@ -1904,11 +2102,25 @@
       clearTimeout(nativeDetectTimer);
       nativeDetectTimer = null;
     }
+    const wasInFlight = nativeDetectInFlight;
     nativeDetectInFlight = false;
     nativeConsecutiveErrors = 0;
     nativeHasSucceeded = false;
     nativeUseCanvasSource = false;
+    turnOffTorchBestEffort();
+    resetTorchState();
     disconnectVideoResizeObserver();
+
+    if (!wasInFlight) {
+      if (nativeEnhancedCanvas) {
+        nativeEnhancedCanvas.width = 0;
+        nativeEnhancedCanvas.height = 0;
+      }
+      if (nativeOffscreenCanvas) {
+        nativeOffscreenCanvas.width = 0;
+        nativeOffscreenCanvas.height = 0;
+      }
+    }
 
     if (nativeVideoElement) {
       try {
@@ -2090,13 +2302,248 @@
     updateShutterUi();
   }
 
-  function scheduleNextNativeDetect(sessionId) {
+  function computeEnhancedCropRect(sourceW, sourceH, metrics) {
+    if (sourceW <= 0 || sourceH <= 0) {
+      return null;
+    }
+
+    let centerX = sourceW / 2;
+    let centerY = sourceH / 2;
+    let tbVideoW = sourceW * 0.64;
+    let tbVideoH = sourceH * 0.36;
+
+    if (
+      metrics &&
+      metrics.videoMetrics &&
+      metrics.targetBox &&
+      metrics.videoMetrics.renderWidth > 0 &&
+      metrics.videoMetrics.renderHeight > 0
+    ) {
+      const vm = metrics.videoMetrics;
+      const tb = metrics.targetBox;
+      const tbLeft = ((tb.x - vm.renderLeft) / vm.renderWidth) * sourceW;
+      const tbTop = ((tb.y - vm.renderTop) / vm.renderHeight) * sourceH;
+      tbVideoW = (tb.width / vm.renderWidth) * sourceW;
+      tbVideoH = (tb.height / vm.renderHeight) * sourceH;
+      centerX = tbLeft + tbVideoW / 2;
+      centerY = tbTop + tbVideoH / 2;
+    }
+
+    // 扁平コード（Code 39 等）は横に広く左右のクワイエットゾーンも必要なため、
+    // 横方向はフレーム幅の80%以上を確保して中央レティクル周辺を切り出す
+    const rawCropW = Math.max(
+      sourceW * ENHANCED_CROP_MIN_WIDTH_RATIO,
+      Math.min(sourceW * ENHANCED_CROP_MAX_WIDTH_RATIO, tbVideoW * 1.25)
+    );
+    const sw = Math.max(1, Math.min(sourceW, Math.round(rawCropW)));
+
+    // 縦方向はターゲット枠全体＋上下余白をカバーしつつ中央帯に絞る
+    const rawCropH = Math.max(
+      tbVideoH,
+      Math.min(
+        sourceH * ENHANCED_CROP_MAX_HEIGHT_RATIO,
+        Math.max(sourceH * ENHANCED_CROP_MIN_HEIGHT_RATIO, tbVideoH * 1.25)
+      )
+    );
+    const sh = Math.max(1, Math.min(sourceH, Math.round(rawCropH)));
+
+    const sx = Math.max(0, Math.min(sourceW - sw, Math.round(centerX - sw / 2)));
+    const sy = Math.max(0, Math.min(sourceH - sh, Math.round(centerY - sh / 2)));
+
+    // 低解像度時は強め（3倍）、中解像度は2.5倍、高解像度時は2倍へ拡大（GPUテクスチャ上限4096px内）
+    let targetScale = 2.5;
+    if (sw <= 640) {
+      targetScale = 3.0;
+    } else if (sw > 1000) {
+      targetScale = 2.0;
+    }
+    const maxAllowedScale = Math.min(
+      ENHANCED_MAX_CANVAS_EDGE / sw,
+      ENHANCED_MAX_CANVAS_EDGE / sh
+    );
+    const scale = Math.max(1, Math.min(targetScale, maxAllowedScale));
+    const dstW = Math.max(1, Math.round(sw * scale));
+    const dstH = Math.max(1, Math.round(sh * scale));
+
+    return {
+      sx: sx,
+      sy: sy,
+      sw: sw,
+      sh: sh,
+      dstW: dstW,
+      dstH: dstH,
+      scaleX: dstW / sw,
+      scaleY: dstH / sh,
+    };
+  }
+
+  function drawEnhancedCropToCanvas(sourceElement, sourceW, sourceH, metrics) {
+    const cropInfo = computeEnhancedCropRect(sourceW, sourceH, metrics);
+    if (!cropInfo) {
+      return null;
+    }
+
+    if (!nativeEnhancedCanvas) {
+      nativeEnhancedCanvas = document.createElement("canvas");
+      nativeEnhancedCtx = nativeEnhancedCanvas.getContext("2d");
+    }
+    if (!nativeEnhancedCtx) {
+      return null;
+    }
+
+    if (
+      nativeEnhancedCanvas.width !== cropInfo.dstW ||
+      nativeEnhancedCanvas.height !== cropInfo.dstH
+    ) {
+      nativeEnhancedCanvas.width = cropInfo.dstW;
+      nativeEnhancedCanvas.height = cropInfo.dstH;
+    }
+
+    // キャンバスリサイズ時にコンテキスト状態がリセットされるため毎回設定する
+    nativeEnhancedCtx.imageSmoothingEnabled = true;
+    if ("imageSmoothingQuality" in nativeEnhancedCtx) {
+      nativeEnhancedCtx.imageSmoothingQuality = "high";
+    }
+
+    nativeEnhancedCtx.drawImage(
+      sourceElement,
+      cropInfo.sx,
+      cropInfo.sy,
+      cropInfo.sw,
+      cropInfo.sh,
+      0,
+      0,
+      cropInfo.dstW,
+      cropInfo.dstH
+    );
+
+    return cropInfo;
+  }
+
+  function inverseTransformBarcodeFromCrop(barcode, cropInfo) {
+    if (!barcode || typeof barcode !== "object" || !cropInfo) {
+      return null;
+    }
+
+    let cornerPoints = null;
+    if (Array.isArray(barcode.cornerPoints) && barcode.cornerPoints.length > 0) {
+      const transformed = [];
+      for (let i = 0; i < barcode.cornerPoints.length; i++) {
+        const pt = normalizePoint(barcode.cornerPoints[i]);
+        if (pt) {
+          transformed.push({
+            x: cropInfo.sx + pt.x / cropInfo.scaleX,
+            y: cropInfo.sy + pt.y / cropInfo.scaleY,
+          });
+        }
+      }
+      if (transformed.length > 0) {
+        cornerPoints = transformed;
+      }
+    }
+
+    let boundingBox = null;
+    if (barcode.boundingBox && typeof barcode.boundingBox === "object") {
+      const bx = Number(
+        barcode.boundingBox.x != null
+          ? barcode.boundingBox.x
+          : barcode.boundingBox.left
+      );
+      const by = Number(
+        barcode.boundingBox.y != null
+          ? barcode.boundingBox.y
+          : barcode.boundingBox.top
+      );
+      const bw = Number(barcode.boundingBox.width);
+      const bh = Number(barcode.boundingBox.height);
+      if (
+        Number.isFinite(bx) &&
+        Number.isFinite(by) &&
+        Number.isFinite(bw) &&
+        Number.isFinite(bh)
+      ) {
+        boundingBox = {
+          x: cropInfo.sx + bx / cropInfo.scaleX,
+          y: cropInfo.sy + by / cropInfo.scaleY,
+          width: bw / cropInfo.scaleX,
+          height: bh / cropInfo.scaleY,
+        };
+      }
+    }
+
+    return {
+      rawValue: barcode.rawValue,
+      format: barcode.format,
+      cornerPoints: cornerPoints,
+      boundingBox: boundingBox,
+    };
+  }
+
+  function buildBarcodeDedupeKey(barcode) {
+    if (!barcode || typeof barcode !== "object") {
+      return "";
+    }
+    const value = String(barcode.rawValue || "").trim();
+    if (!value) {
+      return "";
+    }
+    const format = mapBarcodeDetectorFormat(barcode.format);
+    return value + "\u0000" + format;
+  }
+
+  function mergeNativePassDetections(fullBarcodes, enhancedBarcodes) {
+    const merged = [];
+    const fullSeenKeys = new Set();
+
+    // 1. 全フレーム側を優先採用（同一ラベル上に同値コードが複数ある場合も保持）
+    if (Array.isArray(fullBarcodes)) {
+      for (let i = 0; i < fullBarcodes.length; i++) {
+        const item = fullBarcodes[i];
+        const key = buildBarcodeDedupeKey(item);
+        if (!key) {
+          continue;
+        }
+        const extracted = extractRawPointsFromDetectedBarcode(item);
+        if (!extracted || !extracted.points || extracted.points.length < 2) {
+          continue;
+        }
+        fullSeenKeys.add(key);
+        merged.push(item);
+      }
+    }
+
+    // 2. 全フレームで見つからなかったコード（扁平 Code 39 等）のみ強化パスから補完
+    const enhancedSeenKeys = new Set();
+    if (Array.isArray(enhancedBarcodes)) {
+      for (let i = 0; i < enhancedBarcodes.length; i++) {
+        const item = enhancedBarcodes[i];
+        const key = buildBarcodeDedupeKey(item);
+        if (!key || fullSeenKeys.has(key) || enhancedSeenKeys.has(key)) {
+          continue;
+        }
+        const extracted = extractRawPointsFromDetectedBarcode(item);
+        if (!extracted || !extracted.points || extracted.points.length < 2) {
+          continue;
+        }
+        enhancedSeenKeys.add(key);
+        merged.push(item);
+      }
+    }
+
+    return merged;
+  }
+
+  function scheduleNextNativeDetect(sessionId, delayMs) {
     if (sessionId !== scanSessionId || !isScanning || activeBackend !== "native") {
       return;
     }
+    const waitMs =
+      typeof delayMs === "number" && Number.isFinite(delayMs)
+        ? Math.max(NATIVE_DETECT_MIN_DELAY_MS, Math.round(delayMs))
+        : NATIVE_DETECT_CYCLE_MS;
     nativeDetectTimer = setTimeout(function () {
       runNativeDetectStep(sessionId);
-    }, NATIVE_DETECT_INTERVAL_MS);
+    }, waitMs);
   }
 
   async function runNativeDetectStep(sessionId) {
@@ -2123,10 +2570,25 @@
     }
 
     nativeDetectInFlight = true;
+    const stepStartMs =
+      typeof performance !== "undefined" && typeof performance.now === "function"
+        ? performance.now()
+        : Date.now();
     const sourceW = video.videoWidth;
     const sourceH = video.videoHeight;
 
     try {
+      let metrics = overlayMetrics;
+      if (
+        !metrics ||
+        !metrics.videoMetrics ||
+        !metrics.targetBox ||
+        metrics.videoMetrics.videoWidth !== sourceW ||
+        metrics.videoMetrics.videoHeight !== sourceH
+      ) {
+        metrics = syncOverlayLayout();
+      }
+
       let detectInput = video;
       if (nativeUseCanvasSource) {
         if (!nativeOffscreenCanvas) {
@@ -2146,14 +2608,50 @@
         detectInput = nativeOffscreenCanvas;
       }
 
-      const barcodes = await nativeDetector.detect(detectInput);
+      // 全フレームと同一タイミングのフレームから中央ターゲット領域を切り出し・拡大
+      let enhancedCropInfo = null;
+      try {
+        enhancedCropInfo = drawEnhancedCropToCanvas(
+          nativeUseCanvasSource ? nativeOffscreenCanvas : video,
+          sourceW,
+          sourceH,
+          metrics
+        );
+      } catch (_cropErr) {
+        enhancedCropInfo = null;
+      }
+
+      // パス1: 全フレーム検出
+      const fullBarcodes = await nativeDetector.detect(detectInput);
       if (sessionId !== scanSessionId || !isScanning || activeBackend !== "native") {
         return;
       }
 
+      // パス2: 扁平コード向け中央クロップ＋アップスケール強化検出
+      let enhancedBarcodes = [];
+      if (enhancedCropInfo && nativeEnhancedCanvas) {
+        try {
+          const rawEnhanced = await nativeDetector.detect(nativeEnhancedCanvas);
+          if (sessionId !== scanSessionId || !isScanning || activeBackend !== "native") {
+            return;
+          }
+          if (Array.isArray(rawEnhanced) && rawEnhanced.length > 0) {
+            enhancedBarcodes = rawEnhanced
+              .map(function (item) {
+                return inverseTransformBarcodeFromCrop(item, enhancedCropInfo);
+              })
+              .filter(Boolean);
+          }
+        } catch (_enhancedErr) {
+          // 強化パス固有の失敗時は全フレーム検出結果をそのまま生かす
+          enhancedBarcodes = [];
+        }
+      }
+
       nativeConsecutiveErrors = 0;
       nativeHasSucceeded = true;
-      processNativeFrameDetections(barcodes, sourceW, sourceH);
+      const mergedBarcodes = mergeNativePassDetections(fullBarcodes, enhancedBarcodes);
+      processNativeFrameDetections(mergedBarcodes, sourceW, sourceH);
     } catch (err) {
       if (sessionId !== scanSessionId || !isScanning || activeBackend !== "native") {
         return;
@@ -2179,7 +2677,12 @@
       nativeDetectInFlight = false;
     }
 
-    scheduleNextNativeDetect(sessionId);
+    const stepEndMs =
+      typeof performance !== "undefined" && typeof performance.now === "function"
+        ? performance.now()
+        : Date.now();
+    const elapsedMs = Math.max(0, stepEndMs - stepStartMs);
+    scheduleNextNativeDetect(sessionId, NATIVE_DETECT_CYCLE_MS - elapsedMs);
   }
 
   async function fallbackFromNativeToHtml5Qrcode(failedSessionId) {
@@ -2209,17 +2712,20 @@
       isTransitioning = false;
       if (isScanning) {
         syncOverlayLayout();
+        syncTorchCapability();
         updateShutterUi();
       }
     }
   }
 
   async function startNativeScanner(detector, sessionId) {
-    const stream = await acquireNativeCameraStream();
-    if (sessionId !== scanSessionId) {
-      stream.getTracks().forEach(function (t) {
-        t.stop();
-      });
+    const stream = await acquireNativeCameraStream(sessionId);
+    if (!stream || sessionId !== scanSessionId) {
+      if (stream) {
+        stream.getTracks().forEach(function (t) {
+          t.stop();
+        });
+      }
       return;
     }
 
@@ -2263,8 +2769,9 @@
     attachVideoResizeObserver(video);
     updateCameraUiState("active");
     syncOverlayLayout();
+    syncTorchCapability();
     refreshCameraList();
-    scheduleNextNativeDetect(sessionId);
+    scheduleNextNativeDetect(sessionId, NATIVE_DETECT_MIN_DELAY_MS);
   }
 
   // ---------------------------------------------------------------------------
@@ -2295,13 +2802,17 @@
     return html5Qrcode;
   }
 
-  function getScanConfig() {
-    return {
+  function getScanConfig(videoConstraints) {
+    const config = {
       fps: 10,
       qrbox: function (viewfinderWidth, viewfinderHeight) {
         return computeTargetBoxDimensions(viewfinderWidth, viewfinderHeight);
       },
     };
+    if (videoConstraints && typeof videoConstraints === "object") {
+      config.videoConstraints = videoConstraints;
+    }
+    return config;
   }
 
   function onHtml5QrcodeSuccess(decodedText, decodedResult) {
@@ -2448,92 +2959,147 @@
 
   async function startHtml5QrcodeScanner(sessionId) {
     const scanner = getScannerInstance();
-    const scanConfig = getScanConfig();
     const cameraTarget = selectedCameraId
       ? selectedCameraId
       : { facingMode: "environment" };
+    const baseConstraint = selectedCameraId
+      ? { deviceId: { exact: selectedCameraId } }
+      : { facingMode: { ideal: "environment" } };
 
-    try {
-      await scanner.start(
-        cameraTarget,
-        scanConfig,
-        onHtml5QrcodeSuccess,
-        onScanFailure
-      );
+    // 段階的解像度フォールバック:
+    // ideal 2560x1440 → 1920x1080 → 1280x720 → videoConstraintsなし（facingMode / deviceId のみ）
+    const attempts = [
+      {
+        target: cameraTarget,
+        config: getScanConfig(
+          buildVideoConstraints(baseConstraint, CAMERA_RESOLUTION_PROFILES[0])
+        ),
+      },
+      {
+        target: cameraTarget,
+        config: getScanConfig(
+          buildVideoConstraints(baseConstraint, CAMERA_RESOLUTION_PROFILES[1])
+        ),
+      },
+      {
+        target: cameraTarget,
+        config: getScanConfig(
+          buildVideoConstraints(baseConstraint, CAMERA_RESOLUTION_PROFILES[2])
+        ),
+      },
+      {
+        target: cameraTarget,
+        config: getScanConfig(null),
+      },
+    ];
+
+    let lastErr = null;
+    let started = false;
+
+    for (let i = 0; i < attempts.length; i++) {
       if (sessionId !== scanSessionId) {
-        try {
-          await scanner.stop();
-          scanner.clear();
-        } catch (_ignore) {
-          // 無視
-        }
         return;
       }
-      activeBackend = "html5-qrcode";
-      isScanning = true;
-      activeTargetDetection = null;
-      secondaryDetections = [];
-      attachVideoResizeObserver(getActiveVideoElement());
-      updateCameraUiState("active");
-      syncOverlayLayout();
-      refreshCameraList();
-    } catch (primaryErr) {
-      // 背面カメラ制約で失敗した場合（前面カメラのみの端末など）は検出したカメラで再試行
-      let startedFallback = false;
-      const errName = primaryErr && primaryErr.name ? String(primaryErr.name) : "";
-      const errText = String(primaryErr || "").toLowerCase();
-      const canFallback =
-        !selectedCameraId &&
-        (errName === "OverconstrainedError" ||
-          errName === "NotFoundError" ||
-          errText.includes("overconstrained") ||
-          errText.includes("requested device not found"));
-
-      if (canFallback) {
-        try {
-          const cameras = await window.Html5Qrcode.getCameras();
-          const fallbackCam = pickPreferredCamera(cameras);
-          if (fallbackCam) {
-            await scanner.start(
-              fallbackCam.id,
-              scanConfig,
-              onHtml5QrcodeSuccess,
-              onScanFailure
-            );
-            if (sessionId !== scanSessionId) {
-              try {
-                await scanner.stop();
-                scanner.clear();
-              } catch (_ignore) {
-                // 無視
-              }
-              return;
-            }
-            selectedCameraId = fallbackCam.id;
-            activeBackend = "html5-qrcode";
-            isScanning = true;
-            activeTargetDetection = null;
-            secondaryDetections = [];
-            startedFallback = true;
-            attachVideoResizeObserver(getActiveVideoElement());
-            updateCameraUiState("active");
-            syncOverlayLayout();
-            refreshCameraList();
+      try {
+        await scanner.start(
+          attempts[i].target,
+          attempts[i].config,
+          onHtml5QrcodeSuccess,
+          onScanFailure
+        );
+        started = true;
+        break;
+      } catch (err) {
+        lastErr = err;
+        if (isPermissionOrSecurityCameraError(err)) {
+          try {
+            scanner.clear();
+          } catch (_clearErr) {
+            // クリアエラーは無視
           }
-        } catch (_fallbackErr) {
-          // フォールバックも失敗した場合は元のエラーを表示
+          throw err;
         }
-      }
-
-      if (!startedFallback) {
-        try {
-          scanner.clear();
-        } catch (_clearErr) {
-          // クリアエラーは無視
-        }
-        throw primaryErr;
       }
     }
+
+    // 背面カメラ制約で失敗した場合（前面カメラのみの端末など）は検出したカメラで再試行
+    if (!started && !selectedCameraId && sessionId === scanSessionId) {
+      try {
+        const cameras = await window.Html5Qrcode.getCameras();
+        const fallbackCam = pickPreferredCamera(cameras);
+        if (fallbackCam && sessionId === scanSessionId) {
+          await scanner.start(
+            fallbackCam.id,
+            getScanConfig(null),
+            onHtml5QrcodeSuccess,
+            onScanFailure
+          );
+          selectedCameraId = fallbackCam.id;
+          started = true;
+        }
+      } catch (fallbackErr) {
+        if (isPermissionOrSecurityCameraError(fallbackErr)) {
+          try {
+            scanner.clear();
+          } catch (_clearErr) {
+            // クリアエラーは無視
+          }
+          throw fallbackErr;
+        }
+        lastErr = fallbackErr;
+      }
+    }
+
+    // 最終フォールバック: 制約なし（videoConstraints: {} -> getUserMedia({ audio: false, video: {} })）
+    if (!started && sessionId === scanSessionId) {
+      try {
+        await scanner.start(
+          cameraTarget,
+          getScanConfig({}),
+          onHtml5QrcodeSuccess,
+          onScanFailure
+        );
+        if (selectedCameraId) {
+          selectedCameraId = "";
+        }
+        started = true;
+      } catch (unconstrainedErr) {
+        lastErr = lastErr || unconstrainedErr;
+      }
+    }
+
+    if (!started) {
+      try {
+        scanner.clear();
+      } catch (_clearErr) {
+        // クリアエラーは無視
+      }
+      throw lastErr || new Error("カメラを開始できませんでした");
+    }
+
+    if (sessionId !== scanSessionId) {
+      try {
+        await scanner.stop();
+        scanner.clear();
+      } catch (_ignore) {
+        // 無視
+      }
+      return;
+    }
+
+    const videoEl = getActiveVideoElement();
+    if (videoEl && videoEl.srcObject) {
+      applyBestEffortAutofocus(videoEl.srcObject);
+    }
+    activeBackend = "html5-qrcode";
+    isScanning = true;
+    activeTargetDetection = null;
+    secondaryDetections = [];
+    attachVideoResizeObserver(videoEl);
+    updateCameraUiState("active");
+    syncOverlayLayout();
+    syncTorchCapability();
+    refreshCameraList();
   }
 
   // ---------------------------------------------------------------------------
@@ -2574,6 +3140,7 @@
       }
     } catch (err) {
       stopNativeStreamResources();
+      resetTorchState();
       isScanning = false;
       activeBackend = null;
       activeTargetDetection = null;
@@ -2584,8 +3151,9 @@
     } finally {
       isTransitioning = false;
       if (isScanning) {
-        // isTransitioning 解除後にオーバーレイ・シャッター状態を最終同期
+        // isTransitioning 解除後にオーバーレイ・シャッター・トーチ状態を最終同期
         syncOverlayLayout();
+        syncTorchCapability();
         updateShutterUi();
       }
     }
@@ -2601,6 +3169,8 @@
     activeTargetDetection = null;
     secondaryDetections = [];
     stopDetectionPolling();
+    turnOffTorchBestEffort();
+    resetTorchState();
     clearOverlayCanvas();
     updateShutterUi();
     elements.btnStop.disabled = true;
@@ -2629,6 +3199,7 @@
       isTransitioning = false;
       activeTargetDetection = null;
       secondaryDetections = [];
+      resetTorchState();
       updateCameraUiState("idle");
     }
   }
@@ -2649,6 +3220,12 @@
     });
 
     elements.btnShutter.addEventListener("click", handleShutterCapture);
+
+    if (elements.btnTorch) {
+      elements.btnTorch.addEventListener("click", function () {
+        toggleTorch();
+      });
+    }
 
     elements.btnStart.addEventListener("click", function () {
       startScanner();
@@ -2713,6 +3290,8 @@
     window.addEventListener("pagehide", function () {
       scanSessionId += 1;
       stopDetectionPolling();
+      turnOffTorchBestEffort();
+      resetTorchState();
       if (activeBackend === "native") {
         stopNativeStreamResources();
       } else if (isScanning && html5Qrcode) {
