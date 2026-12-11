@@ -31,6 +31,17 @@
   --danger-border: #fca5a5;
   --danger-text: #7f1d1d;
 
+  --cell-select-bg: rgba(29, 78, 216, 0.14);
+  --cell-select-anchor-bg: rgba(29, 78, 216, 0.24);
+  --cell-select-border: #1d4ed8;
+  --row-checked-bg: rgba(29, 78, 216, 0.07);
+  --col-header-hover-bg: #e2e8f0;
+  --col-header-selected-bg: rgba(29, 78, 216, 0.18);
+  --col-header-selected-text: #1e3a8a;
+  --selection-bar-bg: #eff6ff;
+  --selection-bar-border: #bfdbfe;
+  --selection-bar-text: #1e3a8a;
+
   --radius: 12px;
   --radius-sm: 8px;
   --shadow: 0 1px 3px rgba(15, 23, 42, 0.08), 0 1px 2px rgba(15, 23, 42, 0.04);
@@ -72,6 +83,17 @@
     --danger-bg: #450a0a;
     --danger-border: #b91c1c;
     --danger-text: #fecaca;
+
+    --cell-select-bg: rgba(59, 130, 246, 0.24);
+    --cell-select-anchor-bg: rgba(59, 130, 246, 0.36);
+    --cell-select-border: #60a5fa;
+    --row-checked-bg: rgba(59, 130, 246, 0.12);
+    --col-header-hover-bg: #273549;
+    --col-header-selected-bg: rgba(59, 130, 246, 0.28);
+    --col-header-selected-text: #dbeafe;
+    --selection-bar-bg: rgba(30, 58, 138, 0.35);
+    --selection-bar-border: #2563eb;
+    --selection-bar-text: #dbeafe;
 
     --shadow: 0 1px 3px rgba(0, 0, 0, 0.35);
   }
@@ -1239,6 +1261,29 @@ body {
   gap: 10px;
 }
 
+.table-actions {
+  flex-wrap: wrap;
+}
+
+.selection-status-bar {
+  margin-bottom: 10px;
+  padding: 7px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--selection-bar-border);
+  background-color: var(--selection-bar-bg);
+  color: var(--selection-bar-text);
+  font-size: 0.78rem;
+  font-weight: 700;
+  line-height: 1.45;
+}
+
+.table-selection-hint {
+  margin: 0 0 8px;
+  font-size: 0.75rem;
+  color: var(--text-muted);
+  line-height: 1.45;
+}
+
 .copy-feedback {
   margin-bottom: 10px;
   padding: 8px 12px;
@@ -1291,6 +1336,11 @@ body {
   -webkit-user-select: text;
 }
 
+.data-table.is-dragging-cells {
+  user-select: none;
+  -webkit-user-select: none;
+}
+
 .data-table thead th {
   padding: 9px 10px;
   background-color: var(--surface-muted);
@@ -1302,11 +1352,62 @@ body {
   border-bottom: 1px solid var(--border);
 }
 
+.data-table thead th.col-selectable {
+  cursor: pointer;
+  user-select: none;
+  -webkit-user-select: none;
+  touch-action: manipulation;
+  transition: background-color 0.12s ease, color 0.12s ease;
+}
+
+.data-table thead th.col-selectable:hover {
+  background-color: var(--col-header-hover-bg);
+  color: var(--text);
+}
+
+.data-table thead th.col-selectable:focus-visible {
+  outline: 2px solid var(--primary);
+  outline-offset: -2px;
+}
+
+.data-table thead th.col-selectable.is-col-selected {
+  background-color: var(--col-header-selected-bg);
+  color: var(--col-header-selected-text);
+}
+
+.data-table th.col-select,
+.data-table td.cell-select {
+  width: 40px;
+  min-width: 40px;
+  padding: 6px;
+  text-align: center;
+  vertical-align: middle;
+  cursor: pointer;
+  user-select: none;
+  -webkit-user-select: none;
+  touch-action: manipulation;
+}
+
+.table-checkbox {
+  width: 18px;
+  height: 18px;
+  margin: 0;
+  vertical-align: middle;
+  accent-color: var(--primary);
+  cursor: pointer;
+}
+
 .data-table tbody td {
   padding: 8px 10px;
   border-bottom: 1px solid var(--border-subtle);
   vertical-align: middle;
   color: var(--text);
+}
+
+.data-table tbody td.cell-selectable {
+  cursor: cell;
+  touch-action: manipulation;
+  transition: background-color 0.08s ease;
 }
 
 .data-table tbody tr:last-child td {
@@ -1315,6 +1416,47 @@ body {
 
 .data-table tbody tr:nth-child(even) {
   background-color: var(--surface-muted);
+}
+
+.data-table tbody tr.is-row-checked {
+  background-color: var(--row-checked-bg);
+}
+
+.data-table tbody tr.is-row-checked td.cell-select {
+  box-shadow: inset 3px 0 0 0 var(--primary);
+}
+
+.data-table tbody td.is-cell-selected {
+  background-color: var(--cell-select-bg);
+}
+
+.data-table tbody td.is-cell-anchor {
+  background-color: var(--cell-select-anchor-bg);
+}
+
+.data-table tbody td.is-cell-selected,
+.data-table thead th.is-col-selected {
+  box-shadow:
+    var(--sel-top, 0 0 0 0 transparent),
+    var(--sel-bottom, 0 0 0 0 transparent),
+    var(--sel-left, 0 0 0 0 transparent),
+    var(--sel-right, 0 0 0 0 transparent);
+}
+
+.data-table .is-range-top {
+  --sel-top: inset 0 2px 0 0 var(--cell-select-border);
+}
+
+.data-table .is-range-bottom {
+  --sel-bottom: inset 0 -2px 0 0 var(--cell-select-border);
+}
+
+.data-table .is-range-left {
+  --sel-left: inset 2px 0 0 0 var(--cell-select-border);
+}
+
+.data-table .is-range-right {
+  --sel-right: inset -2px 0 0 0 var(--cell-select-border);
 }
 
 .data-table th.col-num,

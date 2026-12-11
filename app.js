@@ -116,6 +116,9 @@
     MAC: "mac",
   };
 
+  const RECORDS_TABLE_HEADERS = ["日時", "コード", "形式", "重複回数"];
+  const MAC_TABLE_HEADERS = ["MACアドレス", "元の値", "形式", "日時", "回数"];
+
   // ネイティブ BarcodeDetector API で利用するバーコード形式
   const REQUESTED_BD_FORMATS = [
     "qr_code",
@@ -213,16 +216,26 @@
     panelMac: document.getElementById("panel-mac"),
     tableCount: document.getElementById("table-count"),
     btnCopyRecordsTable: document.getElementById("btn-copy-records-table"),
+    btnClearRecordsSelection: document.getElementById("btn-clear-records-selection"),
+    recordsSelectionBar: document.getElementById("records-selection-bar"),
+    recordsSelectionHint: document.getElementById("records-selection-hint"),
     tableFeedback: document.getElementById("table-feedback"),
     tableEmptyState: document.getElementById("table-empty-state"),
     recordsTableWrapper: document.getElementById("records-table-wrapper"),
+    recordsTable: document.getElementById("records-table"),
+    recordsSelectAll: document.getElementById("records-select-all"),
     recordsTableBody: document.getElementById("records-table-body"),
     macCount: document.getElementById("mac-count"),
     btnCopyMacTable: document.getElementById("btn-copy-mac-table"),
+    btnClearMacSelection: document.getElementById("btn-clear-mac-selection"),
     btnExportMacCsv: document.getElementById("btn-export-mac-csv"),
+    macSelectionBar: document.getElementById("mac-selection-bar"),
+    macSelectionHint: document.getElementById("mac-selection-hint"),
     macFeedback: document.getElementById("mac-feedback"),
     macEmptyState: document.getElementById("mac-empty-state"),
     macTableWrapper: document.getElementById("mac-table-wrapper"),
+    macTable: document.getElementById("mac-table"),
+    macSelectAll: document.getElementById("mac-select-all"),
     macTableBody: document.getElementById("mac-table-body"),
   };
 
@@ -235,6 +248,23 @@
     macBtn: null,
     macBanner: null,
   };
+  // 表のセル範囲選択・行チェック選択状態（チェックはID/正規化MACでリアルタイム再描画をまたいで保持）
+  const tableSelectionState = {
+    records: {
+      selectedKeys: new Set(),
+      cellSelection: null,
+      rowKeys: [],
+      rows: [],
+    },
+    mac: {
+      selectedKeys: new Set(),
+      cellSelection: null,
+      rowKeys: [],
+      rows: [],
+    },
+  };
+  let activeMouseCellDrag = null;
+  let suppressTableClick = null;
   let html5Qrcode = null;
   let activeBackend = null; // "native" | "html5-qrcode" | null
   let isScanning = false;
@@ -1814,12 +1844,37 @@
     return String(value == null ? "" : value).replace(/\r\n|[\t\r\n]/g, " ");
   }
 
-  function buildRecordsTsv(recordList) {
-    if (!Array.isArray(recordList) || recordList.length === 0) {
-      return "";
+  function toKeySet(keys) {
+    if (keys instanceof Set) {
+      return keys;
     }
-    const lines = ["日時\tコード\t形式\t重複回数"];
-    // 一覧表と同じくスキャン順（古い→新しい）で出力し、操作列は除外する
+    const set = new Set();
+    if (Array.isArray(keys)) {
+      for (let i = 0; i < keys.length; i++) {
+        if (keys[i] != null && keys[i] !== "") {
+          set.add(String(keys[i]));
+        }
+      }
+    } else if (
+      keys &&
+      typeof keys.forEach === "function" &&
+      typeof keys.has === "function"
+    ) {
+      keys.forEach(function (item) {
+        if (item != null && item !== "") {
+          set.add(String(item));
+        }
+      });
+    }
+    return set;
+  }
+
+  function getRecordsTableRows(recordList) {
+    if (!Array.isArray(recordList) || recordList.length === 0) {
+      return [];
+    }
+    const rows = [];
+    // 一覧表と同じくスキャン順（古い→新しい）で生成し、チェック列・操作列は含めない
     for (let i = recordList.length - 1; i >= 0; i--) {
       const record = recordList[i];
       if (!record) {
@@ -1829,39 +1884,582 @@
         typeof record.duplicateCount === "number" && record.duplicateCount > 0
           ? record.duplicateCount
           : 0;
-      lines.push(
-        [
-          sanitizeTsvField(record.timestamp),
-          sanitizeTsvField(record.code),
-          sanitizeTsvField(getFormatLabel(record.format)),
+      rows.push({
+        key: record.id != null ? String(record.id) : "",
+        cells: [
+          record.timestamp != null ? String(record.timestamp) : "",
+          record.code != null ? String(record.code) : "",
+          getFormatLabel(record.format),
           String(dupCount),
-        ].join("\t")
-      );
+        ],
+      });
     }
-    return lines.join("\n");
+    return rows;
   }
 
-  function buildMacTsv(macEntries) {
+  function getMacTableRows(macEntries) {
     if (!Array.isArray(macEntries) || macEntries.length === 0) {
-      return "";
+      return [];
     }
-    const lines = ["MACアドレス\t元の値\t形式\t日時\t回数"];
+    const rows = [];
     for (let i = 0; i < macEntries.length; i++) {
       const entry = macEntries[i];
       if (!entry) {
         continue;
       }
-      lines.push(
-        [
-          sanitizeTsvField(entry.mac),
-          sanitizeTsvField(entry.originalValue),
-          sanitizeTsvField(getFormatLabel(entry.format)),
-          sanitizeTsvField(entry.timestamp),
-          String(entry.count),
-        ].join("\t")
+      rows.push({
+        key: entry.mac != null ? String(entry.mac) : "",
+        cells: [
+          entry.mac != null ? String(entry.mac) : "",
+          entry.originalValue != null ? String(entry.originalValue) : "",
+          getFormatLabel(entry.format),
+          entry.timestamp != null ? String(entry.timestamp) : "",
+          String(entry.count != null ? entry.count : 0),
+        ],
+      });
+    }
+    return rows;
+  }
+
+  function pruneSelectedKeys(selectedKeys, validKeys) {
+    const validSet = toKeySet(validKeys);
+    const next = new Set();
+    if (validSet.size === 0) {
+      return next;
+    }
+    const currentSet = toKeySet(selectedKeys);
+    currentSet.forEach(function (key) {
+      if (validSet.has(key)) {
+        next.add(key);
+      }
+    });
+    return next;
+  }
+
+  function normalizeCellRange(range, rowCount, colCount) {
+    if (!range || typeof range !== "object" || rowCount <= 0 || colCount <= 0) {
+      return null;
+    }
+    const maxRow = rowCount - 1;
+    const maxCol = colCount - 1;
+    const mode = range.mode === "column" ? "column" : "cell";
+
+    if (mode === "column") {
+      const rawC1 = range.anchorCol != null ? range.anchorCol : range.startCol;
+      const rawC2 = range.endCol != null ? range.endCol : rawC1;
+      if (
+        rawC1 == null ||
+        rawC2 == null ||
+        !Number.isFinite(Number(rawC1)) ||
+        !Number.isFinite(Number(rawC2))
+      ) {
+        return null;
+      }
+      const c1 = Math.max(0, Math.min(maxCol, Math.trunc(Number(rawC1))));
+      const c2 = Math.max(0, Math.min(maxCol, Math.trunc(Number(rawC2))));
+      const startCol = Math.min(c1, c2);
+      const endCol = Math.max(c1, c2);
+      const includeHeader =
+        range.includeHeader !== undefined ? Boolean(range.includeHeader) : true;
+      return {
+        mode: "column",
+        startRow: 0,
+        endRow: maxRow,
+        startCol: startCol,
+        endCol: endCol,
+        rowCount: rowCount,
+        colCount: endCol - startCol + 1,
+        includeHeader: includeHeader,
+      };
+    }
+
+    const rawR1 = range.anchorRow != null ? range.anchorRow : range.startRow;
+    const rawR2 = range.endRow != null ? range.endRow : rawR1;
+    const rawC1 = range.anchorCol != null ? range.anchorCol : range.startCol;
+    const rawC2 = range.endCol != null ? range.endCol : rawC1;
+    if (
+      rawR1 == null ||
+      rawR2 == null ||
+      rawC1 == null ||
+      rawC2 == null ||
+      !Number.isFinite(Number(rawR1)) ||
+      !Number.isFinite(Number(rawR2)) ||
+      !Number.isFinite(Number(rawC1)) ||
+      !Number.isFinite(Number(rawC2))
+    ) {
+      return null;
+    }
+    const r1 = Math.max(0, Math.min(maxRow, Math.trunc(Number(rawR1))));
+    const r2 = Math.max(0, Math.min(maxRow, Math.trunc(Number(rawR2))));
+    const c1 = Math.max(0, Math.min(maxCol, Math.trunc(Number(rawC1))));
+    const c2 = Math.max(0, Math.min(maxCol, Math.trunc(Number(rawC2))));
+    const startRow = Math.min(r1, r2);
+    const endRow = Math.max(r1, r2);
+    const startCol = Math.min(c1, c2);
+    const endCol = Math.max(c1, c2);
+
+    return {
+      mode: "cell",
+      startRow: startRow,
+      endRow: endRow,
+      startCol: startCol,
+      endCol: endCol,
+      rowCount: endRow - startRow + 1,
+      colCount: endCol - startCol + 1,
+      includeHeader: Boolean(range.includeHeader),
+    };
+  }
+
+  function areKeyListsEqual(prevKeys, nextKeys) {
+    if (!Array.isArray(prevKeys) || !Array.isArray(nextKeys)) {
+      return false;
+    }
+    if (prevKeys.length !== nextKeys.length) {
+      return false;
+    }
+    for (let i = 0; i < prevKeys.length; i++) {
+      if (prevKeys[i] !== nextKeys[i]) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  function reconcileCellSelection(cellSelection, prevRowKeys, nextRowKeys, colCount) {
+    if (
+      !cellSelection ||
+      !Array.isArray(nextRowKeys) ||
+      nextRowKeys.length === 0 ||
+      colCount <= 0
+    ) {
+      return null;
+    }
+    // 行追加・削除・順序変化など表構造が変わった場合は安全にセル選択をクリアする
+    if (!areKeyListsEqual(prevRowKeys, nextRowKeys)) {
+      return null;
+    }
+    const normalized = normalizeCellRange(
+      cellSelection,
+      nextRowKeys.length,
+      colCount
+    );
+    return normalized ? cellSelection : null;
+  }
+
+  function applyCellTapSelection(
+    currentSelection,
+    row,
+    col,
+    rowCount,
+    colCount,
+    options
+  ) {
+    if (
+      rowCount <= 0 ||
+      colCount <= 0 ||
+      !Number.isInteger(row) ||
+      !Number.isInteger(col) ||
+      row < 0 ||
+      row >= rowCount ||
+      col < 0 ||
+      col >= colCount
+    ) {
+      return currentSelection || null;
+    }
+
+    const shiftKey = Boolean(options && options.shiftKey);
+    if (shiftKey && currentSelection) {
+      const anchorRow =
+        currentSelection.mode === "column"
+          ? 0
+          : Math.max(
+              0,
+              Math.min(rowCount - 1, Math.trunc(Number(currentSelection.anchorRow) || 0))
+            );
+      const anchorCol = Math.max(
+        0,
+        Math.min(colCount - 1, Math.trunc(Number(currentSelection.anchorCol) || 0))
       );
+      return {
+        mode: "cell",
+        anchorRow: anchorRow,
+        anchorCol: anchorCol,
+        endRow: row,
+        endCol: col,
+        stage: "extended",
+        includeHeader: false,
+      };
+    }
+
+    // タップ-タップ方式: アンカー設定直後の別セルタップで矩形拡張、同じセル再タップで解除
+    if (
+      currentSelection &&
+      currentSelection.mode === "cell" &&
+      currentSelection.stage === "anchor"
+    ) {
+      if (
+        currentSelection.anchorRow === row &&
+        currentSelection.anchorCol === col
+      ) {
+        return null;
+      }
+      return {
+        mode: "cell",
+        anchorRow: currentSelection.anchorRow,
+        anchorCol: currentSelection.anchorCol,
+        endRow: row,
+        endCol: col,
+        stage: "extended",
+        includeHeader: false,
+      };
+    }
+
+    // 未選択・既存範囲確定後・列選択後は新しいアンカー（1×1）を開始
+    return {
+      mode: "cell",
+      anchorRow: row,
+      anchorCol: col,
+      endRow: row,
+      endCol: col,
+      stage: "anchor",
+      includeHeader: false,
+    };
+  }
+
+  function applyHeaderTapSelection(
+    currentSelection,
+    col,
+    rowCount,
+    colCount,
+    options
+  ) {
+    if (
+      rowCount <= 0 ||
+      colCount <= 0 ||
+      !Number.isInteger(col) ||
+      col < 0 ||
+      col >= colCount
+    ) {
+      return null;
+    }
+
+    const shiftKey = Boolean(options && options.shiftKey);
+    if (shiftKey && currentSelection && currentSelection.mode === "column") {
+      const anchorCol = Math.max(
+        0,
+        Math.min(colCount - 1, Math.trunc(Number(currentSelection.anchorCol) || 0))
+      );
+      return {
+        mode: "column",
+        anchorRow: 0,
+        anchorCol: anchorCol,
+        endRow: rowCount - 1,
+        endCol: col,
+        stage: "extended",
+        includeHeader: true,
+      };
+    }
+
+    // 単一列選択中に同じ列見出しを再タップした場合は解除
+    if (
+      currentSelection &&
+      currentSelection.mode === "column" &&
+      currentSelection.anchorCol === col &&
+      currentSelection.endCol === col
+    ) {
+      return null;
+    }
+
+    // 列選択は仕様としてヘッダーを含める（includeHeader: true）
+    return {
+      mode: "column",
+      anchorRow: 0,
+      anchorCol: col,
+      endRow: rowCount - 1,
+      endCol: col,
+      stage: "extended",
+      includeHeader: true,
+    };
+  }
+
+  function computeSelectAllCheckboxState(checkedCount, totalCount) {
+    if (!Number.isFinite(totalCount) || totalCount <= 0) {
+      return { checked: false, indeterminate: false, disabled: true };
+    }
+    const safeChecked = Number.isFinite(checkedCount) ? checkedCount : 0;
+    if (safeChecked <= 0) {
+      return { checked: false, indeterminate: false, disabled: false };
+    }
+    if (safeChecked >= totalCount) {
+      return { checked: true, indeterminate: false, disabled: false };
+    }
+    return { checked: false, indeterminate: true, disabled: false };
+  }
+
+  function buildCellRangeTsv(headers, rows, range) {
+    if (
+      !Array.isArray(headers) ||
+      headers.length === 0 ||
+      !Array.isArray(rows) ||
+      rows.length === 0
+    ) {
+      return "";
+    }
+    const norm = normalizeCellRange(range, rows.length, headers.length);
+    if (!norm) {
+      return "";
+    }
+
+    const lines = [];
+    if (norm.includeHeader) {
+      const headerCols = [];
+      for (let c = norm.startCol; c <= norm.endCol; c++) {
+        headerCols.push(sanitizeTsvField(headers[c]));
+      }
+      lines.push(headerCols.join("\t"));
+    }
+
+    for (let r = norm.startRow; r <= norm.endRow; r++) {
+      const rowItem = rows[r];
+      const cells = Array.isArray(rowItem)
+        ? rowItem
+        : rowItem && Array.isArray(rowItem.cells)
+          ? rowItem.cells
+          : [];
+      const rowCols = [];
+      for (let c = norm.startCol; c <= norm.endCol; c++) {
+        rowCols.push(sanitizeTsvField(cells[c]));
+      }
+      lines.push(rowCols.join("\t"));
+    }
+
+    return lines.join("\n");
+  }
+
+  function buildCheckedRowsTsv(headers, rows, selectedKeys) {
+    if (
+      !Array.isArray(headers) ||
+      headers.length === 0 ||
+      !Array.isArray(rows) ||
+      rows.length === 0
+    ) {
+      return "";
+    }
+    const keySet = toKeySet(selectedKeys);
+    if (keySet.size === 0) {
+      return "";
+    }
+
+    const matchedRows = [];
+    for (let i = 0; i < rows.length; i++) {
+      const row = rows[i];
+      if (row && keySet.has(String(row.key))) {
+        matchedRows.push(row);
+      }
+    }
+    if (matchedRows.length === 0) {
+      return "";
+    }
+
+    const headerLine = headers.map(sanitizeTsvField).join("\t");
+    const lines = [headerLine];
+    for (let r = 0; r < matchedRows.length; r++) {
+      const cells = Array.isArray(matchedRows[r].cells) ? matchedRows[r].cells : [];
+      const cols = [];
+      for (let c = 0; c < headers.length; c++) {
+        cols.push(sanitizeTsvField(cells[c]));
+      }
+      lines.push(cols.join("\t"));
     }
     return lines.join("\n");
+  }
+
+  function buildRecordsRangeTsv(recordList, range) {
+    return buildCellRangeTsv(
+      RECORDS_TABLE_HEADERS,
+      getRecordsTableRows(recordList),
+      range
+    );
+  }
+
+  function buildMacRangeTsv(macEntries, range) {
+    return buildCellRangeTsv(
+      MAC_TABLE_HEADERS,
+      getMacTableRows(macEntries),
+      range
+    );
+  }
+
+  function buildRecordsCheckedTsv(recordList, selectedIds) {
+    return buildCheckedRowsTsv(
+      RECORDS_TABLE_HEADERS,
+      getRecordsTableRows(recordList),
+      selectedIds
+    );
+  }
+
+  function buildMacCheckedTsv(macEntries, selectedMacs) {
+    return buildCheckedRowsTsv(
+      MAC_TABLE_HEADERS,
+      getMacTableRows(macEntries),
+      selectedMacs
+    );
+  }
+
+  function resolveTableCopyPlan(headers, rows, cellSelection, selectedKeys) {
+    const safeHeaders = Array.isArray(headers) ? headers : [];
+    const safeRows = Array.isArray(rows) ? rows : [];
+    const totalCount = safeRows.length;
+    const colCount = safeHeaders.length;
+    const keySet = toKeySet(selectedKeys);
+
+    let checkedCount = 0;
+    for (let i = 0; i < totalCount; i++) {
+      if (safeRows[i] && keySet.has(String(safeRows[i].key))) {
+        checkedCount += 1;
+      }
+    }
+
+    if (totalCount === 0 || colCount === 0) {
+      return {
+        kind: "empty",
+        buttonLabel: "全件コピー",
+        tsv: "",
+        rowCount: 0,
+        colCount: colCount,
+        checkedCount: 0,
+        totalCount: 0,
+        includeHeader: false,
+        selectedHeaders: [],
+        range: null,
+      };
+    }
+
+    // 優先順位 1: セル範囲選択（矩形選択または列選択）
+    const norm = normalizeCellRange(cellSelection, totalCount, colCount);
+    if (norm) {
+      const selectedHeaders = safeHeaders.slice(norm.startCol, norm.endCol + 1);
+      const isColumn = norm.mode === "column";
+      const headerSuffix = norm.includeHeader ? "・見出し付" : "";
+      const buttonLabel = isColumn
+        ? "選択列をコピー（" +
+          norm.rowCount +
+          "行×" +
+          norm.colCount +
+          "列" +
+          headerSuffix +
+          "）"
+        : "選択範囲をコピー（" +
+          norm.rowCount +
+          "行×" +
+          norm.colCount +
+          "列" +
+          headerSuffix +
+          "）";
+      return {
+        kind: isColumn ? "column" : "cell",
+        buttonLabel: buttonLabel,
+        tsv: buildCellRangeTsv(safeHeaders, safeRows, norm),
+        rowCount: norm.rowCount,
+        colCount: norm.colCount,
+        checkedCount: checkedCount,
+        totalCount: totalCount,
+        includeHeader: norm.includeHeader,
+        selectedHeaders: selectedHeaders,
+        range: norm,
+      };
+    }
+
+    // 優先順位 2: チェック済み行（見出し＋チェック行）
+    if (checkedCount > 0) {
+      return {
+        kind: "checked",
+        buttonLabel: "選択した" + checkedCount + "件をコピー",
+        tsv: buildCheckedRowsTsv(safeHeaders, safeRows, keySet),
+        rowCount: checkedCount,
+        colCount: colCount,
+        checkedCount: checkedCount,
+        totalCount: totalCount,
+        includeHeader: true,
+        selectedHeaders: safeHeaders.slice(),
+        range: null,
+      };
+    }
+
+    // 優先順位 3: 全件（見出し＋全データ行）
+    const allRange = {
+      mode: "cell",
+      startRow: 0,
+      endRow: totalCount - 1,
+      startCol: 0,
+      endCol: colCount - 1,
+      includeHeader: true,
+    };
+    return {
+      kind: "all",
+      buttonLabel: "全件コピー",
+      tsv: buildCellRangeTsv(safeHeaders, safeRows, allRange),
+      rowCount: totalCount,
+      colCount: colCount,
+      checkedCount: 0,
+      totalCount: totalCount,
+      includeHeader: true,
+      selectedHeaders: safeHeaders.slice(),
+      range: null,
+    };
+  }
+
+  function updateSelectionAfterRecordDeletion(
+    selectedRecordIds,
+    selectedMacKeys,
+    remainingRecords
+  ) {
+    const safeRecords = Array.isArray(remainingRecords) ? remainingRecords : [];
+    const validRecordIds = safeRecords
+      .filter(function (item) {
+        return item && item.id != null && item.id !== "";
+      })
+      .map(function (item) {
+        return String(item.id);
+      });
+    const remainingMacEntries = collectMacEntries(safeRecords);
+    const validMacKeys = remainingMacEntries.map(function (entry) {
+      return entry.mac;
+    });
+    return {
+      selectedRecordIds: pruneSelectedKeys(selectedRecordIds, validRecordIds),
+      selectedMacKeys: pruneSelectedKeys(selectedMacKeys, validMacKeys),
+    };
+  }
+
+  function buildRecordsTsv(recordList) {
+    const rows = getRecordsTableRows(recordList);
+    if (rows.length === 0) {
+      return "";
+    }
+    return buildCellRangeTsv(RECORDS_TABLE_HEADERS, rows, {
+      mode: "cell",
+      startRow: 0,
+      endRow: rows.length - 1,
+      startCol: 0,
+      endCol: RECORDS_TABLE_HEADERS.length - 1,
+      includeHeader: true,
+    });
+  }
+
+  function buildMacTsv(macEntries) {
+    const rows = getMacTableRows(macEntries);
+    if (rows.length === 0) {
+      return "";
+    }
+    return buildCellRangeTsv(MAC_TABLE_HEADERS, rows, {
+      mode: "cell",
+      startRow: 0,
+      endRow: rows.length - 1,
+      startCol: 0,
+      endCol: MAC_TABLE_HEADERS.length - 1,
+      includeHeader: true,
+    });
   }
 
   function buildMacCsv(macEntries) {
@@ -1888,14 +2486,350 @@
   }
 
   // ---------------------------------------------------------------------------
-  // 一覧表・MACアドレス表の描画とクリップボードコピー
+  // 一覧表・MACアドレス表の描画、選択状態同期、クリップボードコピー
   // ---------------------------------------------------------------------------
+
+  function getTableUiContext(tableKey) {
+    if (tableKey === "mac") {
+      return {
+        key: "mac",
+        label: "MACアドレス一覧",
+        feedbackKind: "mac",
+        btnTimerKey: "macBtn",
+        headers: MAC_TABLE_HEADERS,
+        tableEl: elements.macTable,
+        tbodyEl: elements.macTableBody,
+        selectAllEl: elements.macSelectAll,
+        copyBtnEl: elements.btnCopyMacTable,
+        clearBtnEl: elements.btnClearMacSelection,
+        selectionBarEl: elements.macSelectionBar,
+        hintEl: elements.macSelectionHint,
+        state: tableSelectionState.mac,
+      };
+    }
+    return {
+      key: "records",
+      label: "一覧表",
+      feedbackKind: "table",
+      btnTimerKey: "tableBtn",
+      headers: RECORDS_TABLE_HEADERS,
+      tableEl: elements.recordsTable,
+      tbodyEl: elements.recordsTableBody,
+      selectAllEl: elements.recordsSelectAll,
+      copyBtnEl: elements.btnCopyRecordsTable,
+      clearBtnEl: elements.btnClearRecordsSelection,
+      selectionBarEl: elements.recordsSelectionBar,
+      hintEl: elements.recordsSelectionHint,
+      state: tableSelectionState.records,
+    };
+  }
+
+  function clearNativeTextSelection() {
+    try {
+      const sel = window.getSelection ? window.getSelection() : null;
+      if (sel && typeof sel.removeAllRanges === "function") {
+        sel.removeAllRanges();
+      }
+    } catch (_err) {
+      // 無視
+    }
+  }
+
+  function hasNonEmptyTextSelectionInsideCell(cellEl) {
+    if (!cellEl) {
+      return false;
+    }
+    try {
+      const sel = window.getSelection ? window.getSelection() : null;
+      if (!sel || sel.isCollapsed || !String(sel.toString() || "").trim()) {
+        return false;
+      }
+      const anchorInCell = Boolean(
+        sel.anchorNode &&
+          typeof cellEl.contains === "function" &&
+          cellEl.contains(sel.anchorNode)
+      );
+      const focusInCell = Boolean(
+        sel.focusNode &&
+          typeof cellEl.contains === "function" &&
+          cellEl.contains(sel.focusNode)
+      );
+      return anchorInCell && focusInCell;
+    } catch (_err) {
+      return false;
+    }
+  }
+
+  function cancelActiveMouseCellDrag() {
+    if (!activeMouseCellDrag) {
+      return;
+    }
+    const ctx = getTableUiContext(activeMouseCellDrag.tableKey);
+    if (ctx && ctx.tableEl && ctx.tableEl.classList) {
+      ctx.tableEl.classList.remove("is-dragging-cells");
+    }
+    activeMouseCellDrag = null;
+  }
+
+  function resetCopyButtonFeedbackTimer(tableKey) {
+    const ctx = getTableUiContext(tableKey);
+    if (!ctx) {
+      return;
+    }
+    if (copyFeedbackTimers[ctx.btnTimerKey]) {
+      clearTimeout(copyFeedbackTimers[ctx.btnTimerKey]);
+      copyFeedbackTimers[ctx.btnTimerKey] = null;
+    }
+    if (ctx.copyBtnEl && ctx.copyBtnEl.classList) {
+      ctx.copyBtnEl.classList.remove("btn-copy-success", "btn-copy-error");
+    }
+  }
+
+  function formatSelectionStatusText(plan, cellSelection) {
+    if (!plan || plan.totalCount === 0) {
+      return "";
+    }
+    if (plan.kind === "cell") {
+      if (cellSelection && cellSelection.stage === "anchor") {
+        return plan.checkedCount > 0
+          ? "セル選択中: 1行×1列（コピー優先・別のマスをタップで拡張）／チェック済み: " +
+              plan.checkedCount +
+              "件"
+          : "セル選択中: 1行×1列（別のマスをタップで範囲拡張／同じマスで解除）";
+      }
+      return plan.checkedCount > 0
+        ? "セル範囲選択中: " +
+            plan.rowCount +
+            "行×" +
+            plan.colCount +
+            "列（コピー優先）／チェック済み: " +
+            plan.checkedCount +
+            "件"
+        : "セル範囲選択中: " +
+            plan.rowCount +
+            "行×" +
+            plan.colCount +
+            "列（見出しなし）";
+    }
+    if (plan.kind === "column") {
+      const colNames = plan.selectedHeaders.join("・");
+      return plan.checkedCount > 0
+        ? "列選択中: " +
+            colNames +
+            "（コピー優先・見出し付）／チェック済み: " +
+            plan.checkedCount +
+            "件"
+        : "列選択中: " +
+            colNames +
+            "（見出し＋" +
+            plan.rowCount +
+            "行×" +
+            plan.colCount +
+            "列）";
+    }
+    if (plan.kind === "checked") {
+      return (
+        "チェック選択中: " +
+        plan.checkedCount +
+        "件 / 全" +
+        plan.totalCount +
+        "件（見出し含む）"
+      );
+    }
+    return "";
+  }
+
+  function syncTableSelectionUi(tableKey, options) {
+    const ctx = getTableUiContext(tableKey);
+    if (!ctx) {
+      return;
+    }
+
+    const plan = resolveTableCopyPlan(
+      ctx.headers,
+      ctx.state.rows,
+      ctx.state.cellSelection,
+      ctx.state.selectedKeys
+    );
+    const isEmpty = plan.totalCount === 0;
+    const hasAnySelection = Boolean(plan.range) || plan.checkedCount > 0;
+
+    if (ctx.selectAllEl) {
+      const cbState = computeSelectAllCheckboxState(
+        plan.checkedCount,
+        plan.totalCount
+      );
+      ctx.selectAllEl.checked = cbState.checked;
+      ctx.selectAllEl.indeterminate = cbState.indeterminate;
+      ctx.selectAllEl.disabled = cbState.disabled;
+    }
+
+    if (ctx.copyBtnEl) {
+      ctx.copyBtnEl.disabled = isEmpty;
+      if (isEmpty || (options && options.resetCopyButtonTimer)) {
+        resetCopyButtonFeedbackTimer(tableKey);
+      }
+      if (!copyFeedbackTimers[ctx.btnTimerKey]) {
+        ctx.copyBtnEl.textContent = plan.buttonLabel;
+      }
+    }
+
+    if (ctx.clearBtnEl) {
+      ctx.clearBtnEl.disabled = isEmpty || !hasAnySelection;
+    }
+
+    if (ctx.hintEl) {
+      ctx.hintEl.classList.toggle("hidden", isEmpty);
+    }
+
+    if (ctx.selectionBarEl) {
+      const statusText = hasAnySelection
+        ? formatSelectionStatusText(plan, ctx.state.cellSelection)
+        : "";
+      ctx.selectionBarEl.classList.toggle("hidden", !statusText);
+      ctx.selectionBarEl.textContent = statusText;
+    }
+
+    const range = plan.range;
+    const isColumnWithHeader = Boolean(
+      range && range.mode === "column" && range.includeHeader
+    );
+
+    if (ctx.tableEl && typeof ctx.tableEl.querySelectorAll === "function") {
+      const headerCells = ctx.tableEl.querySelectorAll(
+        "thead th.col-selectable[data-col]"
+      );
+      for (let i = 0; i < headerCells.length; i++) {
+        const th = headerCells[i];
+        const col = Number(th.dataset.col);
+        const isColSelected = Boolean(
+          isColumnWithHeader && col >= range.startCol && col <= range.endCol
+        );
+        th.classList.toggle("is-col-selected", isColSelected);
+        th.classList.toggle("is-range-top", isColSelected);
+        th.classList.toggle(
+          "is-range-left",
+          Boolean(isColSelected && col === range.startCol)
+        );
+        th.classList.toggle(
+          "is-range-right",
+          Boolean(isColSelected && col === range.endCol)
+        );
+        th.classList.toggle("is-range-bottom", false);
+        th.dataset.selected = isColSelected ? "true" : "false";
+      }
+    }
+
+    if (ctx.tbodyEl && ctx.tbodyEl.children) {
+      const trList = ctx.tbodyEl.children;
+      for (let r = 0; r < trList.length; r++) {
+        const tr = trList[r];
+        const rowKey = tr.dataset ? tr.dataset.rowKey || "" : "";
+        const isChecked = Boolean(rowKey && ctx.state.selectedKeys.has(rowKey));
+        if (tr.classList) {
+          tr.classList.toggle("is-row-checked", isChecked);
+        }
+        if (typeof tr.querySelector === "function") {
+          const rowCb = tr.querySelector("input[data-row-select-key]");
+          if (rowCb && rowCb.checked !== isChecked) {
+            rowCb.checked = isChecked;
+          }
+        }
+        if (typeof tr.querySelectorAll === "function") {
+          const dataCells = tr.querySelectorAll("td.cell-selectable[data-col]");
+          for (let j = 0; j < dataCells.length; j++) {
+            const td = dataCells[j];
+            const c = Number(td.dataset.col);
+            const inRange = Boolean(
+              range &&
+                r >= range.startRow &&
+                r <= range.endRow &&
+                c >= range.startCol &&
+                c <= range.endCol
+            );
+            const isAnchor = Boolean(
+              inRange &&
+                range.mode === "cell" &&
+                ctx.state.cellSelection &&
+                r === ctx.state.cellSelection.anchorRow &&
+                c === ctx.state.cellSelection.anchorCol
+            );
+            td.classList.toggle("is-cell-selected", inRange);
+            td.classList.toggle("is-cell-anchor", isAnchor);
+            td.classList.toggle(
+              "is-range-top",
+              Boolean(inRange && !isColumnWithHeader && r === range.startRow)
+            );
+            td.classList.toggle(
+              "is-range-bottom",
+              Boolean(inRange && r === range.endRow)
+            );
+            td.classList.toggle(
+              "is-range-left",
+              Boolean(inRange && c === range.startCol)
+            );
+            td.classList.toggle(
+              "is-range-right",
+              Boolean(inRange && c === range.endCol)
+            );
+          }
+        }
+      }
+    }
+  }
+
+  function clearTableSelection(tableKey) {
+    const ctx = getTableUiContext(tableKey);
+    if (!ctx) {
+      return;
+    }
+    cancelActiveMouseCellDrag();
+    ctx.state.selectedKeys.clear();
+    ctx.state.cellSelection = null;
+    syncTableSelectionUi(tableKey, { resetCopyButtonTimer: true });
+  }
+
+  function setAllRowsSelected(tableKey, checked) {
+    const ctx = getTableUiContext(tableKey);
+    if (!ctx) {
+      return;
+    }
+    ctx.state.selectedKeys.clear();
+    if (checked) {
+      for (let i = 0; i < ctx.state.rowKeys.length; i++) {
+        if (ctx.state.rowKeys[i]) {
+          ctx.state.selectedKeys.add(ctx.state.rowKeys[i]);
+        }
+      }
+    }
+    syncTableSelectionUi(tableKey, { resetCopyButtonTimer: true });
+  }
 
   function renderRecordsTable() {
     if (!elements.recordsTableBody) {
       return;
     }
-    const count = records.length;
+    const rows = getRecordsTableRows(records);
+    const nextRowKeys = rows.map(function (row) {
+      return row.key;
+    });
+    const state = tableSelectionState.records;
+    const prevRowKeys = state.rowKeys;
+
+    if (!areKeyListsEqual(prevRowKeys, nextRowKeys) && activeMouseCellDrag && activeMouseCellDrag.tableKey === "records") {
+      cancelActiveMouseCellDrag();
+    }
+    state.selectedKeys = pruneSelectedKeys(state.selectedKeys, nextRowKeys);
+    state.cellSelection = reconcileCellSelection(
+      state.cellSelection,
+      prevRowKeys,
+      nextRowKeys,
+      RECORDS_TABLE_HEADERS.length
+    );
+    state.rowKeys = nextRowKeys;
+    state.rows = rows;
+
+    const count = rows.length;
     const isEmpty = count === 0;
 
     if (elements.tableCount) {
@@ -1907,34 +2841,51 @@
     if (elements.recordsTableWrapper) {
       elements.recordsTableWrapper.classList.toggle("hidden", isEmpty);
     }
-    if (elements.btnCopyRecordsTable) {
-      elements.btnCopyRecordsTable.disabled = isEmpty;
-    }
 
     elements.recordsTableBody.textContent = "";
     if (isEmpty) {
+      syncTableSelectionUi("records");
       return;
     }
 
     const fragment = document.createDocumentFragment();
     // スキャン順（古い→新しい）で表示
-    for (let i = records.length - 1; i >= 0; i--) {
-      const record = records[i];
+    for (let displayRow = 0; displayRow < count; displayRow++) {
+      const record = records[records.length - 1 - displayRow];
       const tr = document.createElement("tr");
       tr.dataset.recordId = record.id;
+      tr.dataset.rowKey = record.id;
+      tr.dataset.row = String(displayRow);
+
+      const tdSelect = document.createElement("td");
+      tdSelect.className = "cell-select";
+      const checkbox = document.createElement("input");
+      checkbox.type = "checkbox";
+      checkbox.className = "table-checkbox";
+      checkbox.dataset.rowSelectKey = record.id;
+      checkbox.checked = state.selectedKeys.has(record.id);
+      checkbox.setAttribute("aria-label", "コード " + record.code + " を選択");
+      tdSelect.appendChild(checkbox);
+      tr.appendChild(tdSelect);
 
       const tdTime = document.createElement("td");
-      tdTime.className = "cell-time";
+      tdTime.className = "cell-time cell-selectable";
+      tdTime.dataset.row = String(displayRow);
+      tdTime.dataset.col = "0";
       tdTime.textContent = record.timestamp;
       tr.appendChild(tdTime);
 
       const tdCode = document.createElement("td");
-      tdCode.className = "cell-code";
+      tdCode.className = "cell-code cell-selectable";
+      tdCode.dataset.row = String(displayRow);
+      tdCode.dataset.col = "1";
       tdCode.textContent = record.code;
       tr.appendChild(tdCode);
 
       const tdFormat = document.createElement("td");
-      tdFormat.className = "cell-format";
+      tdFormat.className = "cell-format cell-selectable";
+      tdFormat.dataset.row = String(displayRow);
+      tdFormat.dataset.col = "2";
       tdFormat.textContent = getFormatLabel(record.format);
       tr.appendChild(tdFormat);
 
@@ -1943,7 +2894,10 @@
           ? record.duplicateCount
           : 0;
       const tdDup = document.createElement("td");
-      tdDup.className = "cell-num" + (dupCount > 0 ? " cell-dup-nonzero" : "");
+      tdDup.className =
+        "cell-num cell-selectable" + (dupCount > 0 ? " cell-dup-nonzero" : "");
+      tdDup.dataset.row = String(displayRow);
+      tdDup.dataset.col = "3";
       tdDup.textContent = String(dupCount);
       tr.appendChild(tdDup);
 
@@ -1962,6 +2916,7 @@
     }
 
     elements.recordsTableBody.appendChild(fragment);
+    syncTableSelectionUi("records");
   }
 
   function renderMacTable(macEntries) {
@@ -1969,6 +2924,26 @@
       return;
     }
     const list = Array.isArray(macEntries) ? macEntries : [];
+    const rows = getMacTableRows(list);
+    const nextRowKeys = rows.map(function (row) {
+      return row.key;
+    });
+    const state = tableSelectionState.mac;
+    const prevRowKeys = state.rowKeys;
+
+    if (!areKeyListsEqual(prevRowKeys, nextRowKeys) && activeMouseCellDrag && activeMouseCellDrag.tableKey === "mac") {
+      cancelActiveMouseCellDrag();
+    }
+    state.selectedKeys = pruneSelectedKeys(state.selectedKeys, nextRowKeys);
+    state.cellSelection = reconcileCellSelection(
+      state.cellSelection,
+      prevRowKeys,
+      nextRowKeys,
+      MAC_TABLE_HEADERS.length
+    );
+    state.rowKeys = nextRowKeys;
+    state.rows = rows;
+
     const count = list.length;
     const isEmpty = count === 0;
 
@@ -1981,46 +2956,70 @@
     if (elements.macTableWrapper) {
       elements.macTableWrapper.classList.toggle("hidden", isEmpty);
     }
-    if (elements.btnCopyMacTable) {
-      elements.btnCopyMacTable.disabled = isEmpty;
-    }
     if (elements.btnExportMacCsv) {
       elements.btnExportMacCsv.disabled = isEmpty;
     }
 
     elements.macTableBody.textContent = "";
     if (isEmpty) {
+      syncTableSelectionUi("mac");
       return;
     }
 
     const fragment = document.createDocumentFragment();
-    for (let i = 0; i < list.length; i++) {
-      const entry = list[i];
+    for (let displayRow = 0; displayRow < list.length; displayRow++) {
+      const entry = list[displayRow];
       const tr = document.createElement("tr");
       tr.dataset.mac = entry.mac;
+      tr.dataset.rowKey = entry.mac;
+      tr.dataset.row = String(displayRow);
+
+      const tdSelect = document.createElement("td");
+      tdSelect.className = "cell-select";
+      const checkbox = document.createElement("input");
+      checkbox.type = "checkbox";
+      checkbox.className = "table-checkbox";
+      checkbox.dataset.rowSelectKey = entry.mac;
+      checkbox.checked = state.selectedKeys.has(entry.mac);
+      checkbox.setAttribute(
+        "aria-label",
+        "MACアドレス " + entry.mac + " を選択"
+      );
+      tdSelect.appendChild(checkbox);
+      tr.appendChild(tdSelect);
 
       const tdMac = document.createElement("td");
-      tdMac.className = "cell-mac";
+      tdMac.className = "cell-mac cell-selectable";
+      tdMac.dataset.row = String(displayRow);
+      tdMac.dataset.col = "0";
       tdMac.textContent = entry.mac;
       tr.appendChild(tdMac);
 
       const tdOrig = document.createElement("td");
-      tdOrig.className = "cell-code";
+      tdOrig.className = "cell-code cell-selectable";
+      tdOrig.dataset.row = String(displayRow);
+      tdOrig.dataset.col = "1";
       tdOrig.textContent = entry.originalValue;
       tr.appendChild(tdOrig);
 
       const tdFormat = document.createElement("td");
-      tdFormat.className = "cell-format";
+      tdFormat.className = "cell-format cell-selectable";
+      tdFormat.dataset.row = String(displayRow);
+      tdFormat.dataset.col = "2";
       tdFormat.textContent = getFormatLabel(entry.format);
       tr.appendChild(tdFormat);
 
       const tdTime = document.createElement("td");
-      tdTime.className = "cell-time";
+      tdTime.className = "cell-time cell-selectable";
+      tdTime.dataset.row = String(displayRow);
+      tdTime.dataset.col = "3";
       tdTime.textContent = entry.timestamp;
       tr.appendChild(tdTime);
 
       const tdCount = document.createElement("td");
-      tdCount.className = "cell-num";
+      tdCount.className = "cell-num cell-selectable";
+      tdCount.dataset.row = String(displayRow);
+      tdCount.dataset.col = "4";
       tdCount.textContent = String(entry.count);
       tr.appendChild(tdCount);
 
@@ -2043,6 +3042,7 @@
     }
 
     elements.macTableBody.appendChild(fragment);
+    syncTableSelectionUi("mac");
   }
 
   function fallbackCopyText(text) {
@@ -2118,8 +3118,8 @@
       btn.textContent = success ? "コピーしました" : "コピー失敗";
       copyFeedbackTimers[btnTimerKey] = setTimeout(function () {
         btn.classList.remove("btn-copy-success", "btn-copy-error");
-        btn.textContent = "表をコピー";
         copyFeedbackTimers[btnTimerKey] = null;
+        syncTableSelectionUi(isMac ? "mac" : "records");
       }, 2000);
     }
 
@@ -2138,39 +3138,67 @@
     }
   }
 
-  async function handleCopyRecordsTable() {
-    if (records.length === 0) {
+  async function handleCopyTable(tableKey) {
+    const ctx = getTableUiContext(tableKey);
+    if (!ctx || ctx.state.rows.length === 0) {
       return;
     }
-    const tsv = buildRecordsTsv(records);
-    const ok = await copyTextToClipboard(tsv);
+    const plan = resolveTableCopyPlan(
+      ctx.headers,
+      ctx.state.rows,
+      ctx.state.cellSelection,
+      ctx.state.selectedKeys
+    );
+    if (!plan.tsv) {
+      return;
+    }
+    const ok = await copyTextToClipboard(plan.tsv);
+    let successMsg = "";
+    if (plan.kind === "cell") {
+      successMsg =
+        "選択範囲（" +
+        plan.rowCount +
+        "行×" +
+        plan.colCount +
+        "列" +
+        (plan.includeHeader ? "・見出し含む" : "・見出しなし") +
+        "）をタブ区切り（TSV）でコピーしました。Excel や Google スプレッドシートに貼り付けできます。";
+    } else if (plan.kind === "column") {
+      successMsg =
+        "選択列（" +
+        plan.selectedHeaders.join("・") +
+        "／見出し＋" +
+        plan.rowCount +
+        "行×" +
+        plan.colCount +
+        "列）をタブ区切り（TSV）でコピーしました。Excel や Google スプレッドシートに貼り付けできます。";
+    } else if (plan.kind === "checked") {
+      successMsg =
+        "選択した" +
+        plan.rowCount +
+        "件（見出し含む）をタブ区切り（TSV）でコピーしました。Excel や Google スプレッドシートに貼り付けできます。";
+    } else {
+      successMsg =
+        ctx.label +
+        "の全件（" +
+        plan.rowCount +
+        "件・見出し含む）をタブ区切り（TSV）でコピーしました。Excel や Google スプレッドシートに貼り付けできます。";
+    }
     showCopyFeedback(
-      "table",
+      ctx.feedbackKind,
       ok,
       ok
-        ? "一覧表（" +
-            records.length +
-            "件）をタブ区切り（TSV）でコピーしました。Excel や Google スプレッドシートに貼り付けできます。"
+        ? successMsg
         : "クリップボードへのコピーに失敗しました。表のテキストを選択して手動でコピーしてください。"
     );
   }
 
+  async function handleCopyRecordsTable() {
+    return handleCopyTable("records");
+  }
+
   async function handleCopyMacTable() {
-    const macEntries = collectMacEntries(records);
-    if (macEntries.length === 0) {
-      return;
-    }
-    const tsv = buildMacTsv(macEntries);
-    const ok = await copyTextToClipboard(tsv);
-    showCopyFeedback(
-      "mac",
-      ok,
-      ok
-        ? "MACアドレス一覧（" +
-            macEntries.length +
-            "件）をタブ区切り（TSV）でコピーしました。Excel や Google スプレッドシートに貼り付けできます。"
-        : "クリップボードへのコピーに失敗しました。表のテキストを選択して手動でコピーしてください。"
-    );
+    return handleCopyTable("mac");
   }
 
   function renderRecords() {
@@ -5617,6 +6645,343 @@
   // イベント登録・初期化
   // ---------------------------------------------------------------------------
 
+  function findSelectableCellUnderPointer(event, tableEl) {
+    if (!tableEl) {
+      return null;
+    }
+    if (event.target && typeof event.target.closest === "function") {
+      const direct = event.target.closest("tbody td.cell-selectable[data-row][data-col]");
+      if (direct && typeof tableEl.contains === "function" && tableEl.contains(direct)) {
+        return direct;
+      }
+    }
+    if (
+      typeof document.elementFromPoint === "function" &&
+      Number.isFinite(event.clientX) &&
+      Number.isFinite(event.clientY)
+    ) {
+      const hitEl = document.elementFromPoint(event.clientX, event.clientY);
+      const cell =
+        hitEl && typeof hitEl.closest === "function"
+          ? hitEl.closest("tbody td.cell-selectable[data-row][data-col]")
+          : null;
+      if (cell && typeof tableEl.contains === "function" && tableEl.contains(cell)) {
+        return cell;
+      }
+    }
+    return null;
+  }
+
+  function handleGlobalMouseCellDragMove(event) {
+    if (!activeMouseCellDrag || event.pointerId !== activeMouseCellDrag.pointerId) {
+      return;
+    }
+    const ctx = getTableUiContext(activeMouseCellDrag.tableKey);
+    if (!ctx || !ctx.tableEl || ctx.state.rows.length === 0) {
+      cancelActiveMouseCellDrag();
+      return;
+    }
+    const cell = findSelectableCellUnderPointer(event, ctx.tableEl);
+    if (!cell) {
+      return;
+    }
+    const hr = Number(cell.dataset.row);
+    const hc = Number(cell.dataset.col);
+    if (!Number.isInteger(hr) || !Number.isInteger(hc)) {
+      return;
+    }
+
+    if (!activeMouseCellDrag.active) {
+      // 同一セル内の微小移動では開始せず、別セルへ入った時点で範囲ドラッグへ移行
+      if (
+        hr === activeMouseCellDrag.startRow &&
+        hc === activeMouseCellDrag.startCol
+      ) {
+        return;
+      }
+      activeMouseCellDrag.active = true;
+      if (ctx.tableEl.classList) {
+        ctx.tableEl.classList.add("is-dragging-cells");
+      }
+      clearNativeTextSelection();
+    }
+
+    if (
+      hr === activeMouseCellDrag.lastRow &&
+      hc === activeMouseCellDrag.lastCol &&
+      ctx.state.cellSelection
+    ) {
+      return;
+    }
+
+    activeMouseCellDrag.lastRow = hr;
+    activeMouseCellDrag.lastCol = hc;
+    ctx.state.cellSelection = {
+      mode: "cell",
+      anchorRow: activeMouseCellDrag.anchorRow,
+      anchorCol: activeMouseCellDrag.anchorCol,
+      endRow: hr,
+      endCol: hc,
+      stage: "extended",
+      includeHeader: false,
+    };
+    syncTableSelectionUi(activeMouseCellDrag.tableKey, {
+      resetCopyButtonTimer: true,
+    });
+  }
+
+  function handleGlobalMouseCellDragEnd(event) {
+    if (!activeMouseCellDrag || event.pointerId !== activeMouseCellDrag.pointerId) {
+      return;
+    }
+    const drag = activeMouseCellDrag;
+    cancelActiveMouseCellDrag();
+    if (drag.active) {
+      suppressTableClick = {
+        tableKey: drag.tableKey,
+        untilMs: Date.now() + 250,
+      };
+    }
+  }
+
+  function bindTableSelectionEvents(tableKey) {
+    const ctx = getTableUiContext(tableKey);
+    if (!ctx) {
+      return;
+    }
+
+    if (ctx.selectAllEl) {
+      ctx.selectAllEl.addEventListener("change", function () {
+        setAllRowsSelected(tableKey, Boolean(ctx.selectAllEl.checked));
+      });
+    }
+
+    if (!ctx.tableEl) {
+      return;
+    }
+
+    ctx.tableEl.addEventListener("change", function (event) {
+      const cb =
+        event.target && typeof event.target.closest === "function"
+          ? event.target.closest("input[data-row-select-key]")
+          : null;
+      if (!cb) {
+        return;
+      }
+      const key = cb.dataset.rowSelectKey;
+      if (!key) {
+        return;
+      }
+      if (cb.checked) {
+        ctx.state.selectedKeys.add(key);
+      } else {
+        ctx.state.selectedKeys.delete(key);
+      }
+      syncTableSelectionUi(tableKey, { resetCopyButtonTimer: true });
+    });
+
+    // マウスのみドラッグ選択を補助対応（タッチ・ペンはネイティブスクロール＆タップ-タップを優先）
+    ctx.tableEl.addEventListener("pointerdown", function (event) {
+      if (event.pointerType !== "mouse" || event.button !== 0) {
+        return;
+      }
+      if (!event.target || typeof event.target.closest !== "function") {
+        return;
+      }
+      if (
+        event.target.closest(
+          "button, input, a, label, .cell-select, .cell-action, .col-select, .col-action"
+        )
+      ) {
+        return;
+      }
+
+      const th = event.target.closest("thead th.col-selectable[data-col]");
+      if (th) {
+        if (event.shiftKey) {
+          event.preventDefault();
+        }
+        return;
+      }
+
+      const td = event.target.closest("tbody td.cell-selectable[data-row][data-col]");
+      if (!td || ctx.state.rows.length === 0) {
+        return;
+      }
+      if (event.shiftKey) {
+        event.preventDefault();
+      }
+
+      const row = Number(td.dataset.row);
+      const col = Number(td.dataset.col);
+      if (!Number.isInteger(row) || !Number.isInteger(col)) {
+        return;
+      }
+
+      let anchorRow = row;
+      let anchorCol = col;
+      if (event.shiftKey && ctx.state.cellSelection) {
+        anchorRow =
+          ctx.state.cellSelection.mode === "column"
+            ? 0
+            : Math.max(
+                0,
+                Math.min(
+                  ctx.state.rows.length - 1,
+                  Math.trunc(Number(ctx.state.cellSelection.anchorRow) || 0)
+                )
+              );
+        anchorCol = Math.max(
+          0,
+          Math.min(
+            ctx.headers.length - 1,
+            Math.trunc(Number(ctx.state.cellSelection.anchorCol) || 0)
+          )
+        );
+      }
+
+      activeMouseCellDrag = {
+        tableKey: tableKey,
+        pointerId: event.pointerId,
+        startRow: row,
+        startCol: col,
+        anchorRow: anchorRow,
+        anchorCol: anchorCol,
+        lastRow: row,
+        lastCol: col,
+        active: false,
+      };
+    });
+
+    ctx.tableEl.addEventListener("click", function (event) {
+      if (!event.target || typeof event.target.closest !== "function") {
+        return;
+      }
+
+      if (tableKey === "records") {
+        const delBtn = event.target.closest("[data-delete-id]");
+        if (delBtn) {
+          deleteRecordById(delBtn.dataset.deleteId);
+          return;
+        }
+      } else if (tableKey === "mac") {
+        const delBtn = event.target.closest("[data-delete-mac]");
+        if (delBtn) {
+          deleteRecordsByMac(delBtn.dataset.deleteMac);
+          return;
+        }
+      }
+
+      if (event.target.closest(".cell-action, .col-action")) {
+        return;
+      }
+
+      const thSelect = event.target.closest("th.col-select");
+      if (thSelect) {
+        if (
+          ctx.selectAllEl &&
+          !ctx.selectAllEl.disabled &&
+          event.target !== ctx.selectAllEl
+        ) {
+          const allChecked =
+            ctx.state.rowKeys.length > 0 &&
+            ctx.state.selectedKeys.size >= ctx.state.rowKeys.length;
+          setAllRowsSelected(tableKey, !allChecked);
+        }
+        return;
+      }
+
+      const tdSelect = event.target.closest("td.cell-select");
+      if (tdSelect) {
+        const rowCb = tdSelect.querySelector("input[data-row-select-key]");
+        if (rowCb && event.target !== rowCb) {
+          const nextChecked = !rowCb.checked;
+          rowCb.checked = nextChecked;
+          const key = rowCb.dataset.rowSelectKey;
+          if (key) {
+            if (nextChecked) {
+              ctx.state.selectedKeys.add(key);
+            } else {
+              ctx.state.selectedKeys.delete(key);
+            }
+            syncTableSelectionUi(tableKey, { resetCopyButtonTimer: true });
+          }
+        }
+        return;
+      }
+
+      if (
+        suppressTableClick &&
+        suppressTableClick.tableKey === tableKey &&
+        Date.now() <= suppressTableClick.untilMs
+      ) {
+        suppressTableClick = null;
+        return;
+      }
+
+      const th = event.target.closest("thead th.col-selectable[data-col]");
+      if (th) {
+        const col = Number(th.dataset.col);
+        if (event.shiftKey) {
+          clearNativeTextSelection();
+        }
+        ctx.state.cellSelection = applyHeaderTapSelection(
+          ctx.state.cellSelection,
+          col,
+          ctx.state.rows.length,
+          ctx.headers.length,
+          { shiftKey: Boolean(event.shiftKey) }
+        );
+        syncTableSelectionUi(tableKey, { resetCopyButtonTimer: true });
+        return;
+      }
+
+      const td = event.target.closest("tbody td.cell-selectable[data-row][data-col]");
+      if (td) {
+        if (!event.shiftKey && hasNonEmptyTextSelectionInsideCell(td)) {
+          return;
+        }
+        if (event.shiftKey) {
+          clearNativeTextSelection();
+        }
+        const row = Number(td.dataset.row);
+        const col = Number(td.dataset.col);
+        ctx.state.cellSelection = applyCellTapSelection(
+          ctx.state.cellSelection,
+          row,
+          col,
+          ctx.state.rows.length,
+          ctx.headers.length,
+          { shiftKey: Boolean(event.shiftKey) }
+        );
+        syncTableSelectionUi(tableKey, { resetCopyButtonTimer: true });
+      }
+    });
+
+    ctx.tableEl.addEventListener("keydown", function (event) {
+      if (event.key !== "Enter" && event.key !== " ") {
+        return;
+      }
+      const th =
+        event.target && typeof event.target.closest === "function"
+          ? event.target.closest("thead th.col-selectable[data-col]")
+          : null;
+      if (!th) {
+        return;
+      }
+      event.preventDefault();
+      const col = Number(th.dataset.col);
+      ctx.state.cellSelection = applyHeaderTapSelection(
+        ctx.state.cellSelection,
+        col,
+        ctx.state.rows.length,
+        ctx.headers.length,
+        { shiftKey: Boolean(event.shiftKey) }
+      );
+      syncTableSelectionUi(tableKey, { resetCopyButtonTimer: true });
+    });
+  }
+
   function bindEvents() {
     const tabButtons = [
       { key: TABS.SCAN, el: elements.tabScan },
@@ -5729,23 +7094,37 @@
       deleteRecordById(target.dataset.deleteId);
     });
 
-    if (elements.recordsTableBody) {
-      elements.recordsTableBody.addEventListener("click", function (event) {
-        const target = event.target.closest("[data-delete-id]");
-        if (!target) {
-          return;
-        }
-        deleteRecordById(target.dataset.deleteId);
-      });
-    }
+    bindTableSelectionEvents("records");
+    bindTableSelectionEvents("mac");
 
-    if (elements.macTableBody) {
-      elements.macTableBody.addEventListener("click", function (event) {
-        const target = event.target.closest("[data-delete-mac]");
-        if (!target) {
+    // デスクトップのマウスドラッグによるセル範囲選択（タッチ操作には介入しない）
+    window.addEventListener("pointermove", handleGlobalMouseCellDragMove);
+    window.addEventListener("pointerup", handleGlobalMouseCellDragEnd);
+    window.addEventListener("pointercancel", handleGlobalMouseCellDragEnd);
+    window.addEventListener("blur", cancelActiveMouseCellDrag);
+
+    if (typeof document.addEventListener === "function") {
+      document.addEventListener("keydown", function (event) {
+        if (event.key !== "Escape") {
           return;
         }
-        deleteRecordsByMac(target.dataset.deleteMac);
+        const activeEl = document.activeElement;
+        const tagName = activeEl && activeEl.tagName ? activeEl.tagName.toUpperCase() : "";
+        if (
+          tagName === "TEXTAREA" ||
+          tagName === "SELECT" ||
+          (tagName === "INPUT" &&
+            (!activeEl.classList || !activeEl.classList.contains("table-checkbox")))
+        ) {
+          return;
+        }
+        if (activeTab === TABS.TABLE && tableSelectionState.records.cellSelection) {
+          tableSelectionState.records.cellSelection = null;
+          syncTableSelectionUi("records", { resetCopyButtonTimer: true });
+        } else if (activeTab === TABS.MAC && tableSelectionState.mac.cellSelection) {
+          tableSelectionState.mac.cellSelection = null;
+          syncTableSelectionUi("mac", { resetCopyButtonTimer: true });
+        }
       });
     }
 
@@ -5755,9 +7134,21 @@
       });
     }
 
+    if (elements.btnClearRecordsSelection) {
+      elements.btnClearRecordsSelection.addEventListener("click", function () {
+        clearTableSelection("records");
+      });
+    }
+
     if (elements.btnCopyMacTable) {
       elements.btnCopyMacTable.addEventListener("click", function () {
         handleCopyMacTable();
+      });
+    }
+
+    if (elements.btnClearMacSelection) {
+      elements.btnClearMacSelection.addEventListener("click", function () {
+        clearTableSelection("mac");
       });
     }
 
@@ -5820,6 +7211,24 @@
     buildRecordsTsv: buildRecordsTsv,
     buildMacTsv: buildMacTsv,
     buildMacCsv: buildMacCsv,
+    RECORDS_TABLE_HEADERS: RECORDS_TABLE_HEADERS.slice(),
+    MAC_TABLE_HEADERS: MAC_TABLE_HEADERS.slice(),
+    getRecordsTableRows: getRecordsTableRows,
+    getMacTableRows: getMacTableRows,
+    normalizeCellRange: normalizeCellRange,
+    buildCellRangeTsv: buildCellRangeTsv,
+    buildCheckedRowsTsv: buildCheckedRowsTsv,
+    buildRecordsRangeTsv: buildRecordsRangeTsv,
+    buildMacRangeTsv: buildMacRangeTsv,
+    buildRecordsCheckedTsv: buildRecordsCheckedTsv,
+    buildMacCheckedTsv: buildMacCheckedTsv,
+    pruneSelectedKeys: pruneSelectedKeys,
+    reconcileCellSelection: reconcileCellSelection,
+    applyCellTapSelection: applyCellTapSelection,
+    applyHeaderTapSelection: applyHeaderTapSelection,
+    computeSelectAllCheckboxState: computeSelectAllCheckboxState,
+    resolveTableCopyPlan: resolveTableCopyPlan,
+    updateSelectionAfterRecordDeletion: updateSelectionAfterRecordDeletion,
   };
 
   function init() {

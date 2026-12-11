@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <meta name="theme-color" content="#1d4ed8">
   <title>バーコード / QR スキャナー</title>
-  <link rel="stylesheet" href="./style.css?v=7">
+  <link rel="stylesheet" href="./style.css?v=8">
 </head>
 <body>
   <div class="app">
@@ -265,7 +265,7 @@
             <span id="results-count" class="results-count">0件</span>
           </div>
           <div class="results-actions">
-            <button type="button" id="btn-export-csv" class="btn btn-success btn-sm" disabled>CSV出力</button>
+            <button type="button" id="btn-export-csv" class="btn btn-success btn-sm" disabled>全件CSVダウンロード</button>
             <button type="button" id="btn-clear-all" class="btn btn-danger-outline btn-sm" disabled>全件削除</button>
           </div>
         </div>
@@ -287,10 +287,13 @@
               <h2 id="table-heading" class="card-title">スキャン一覧表</h2>
               <span id="table-count" class="results-count">0件</span>
             </div>
-            <div class="results-actions">
-              <button type="button" id="btn-copy-records-table" class="btn btn-primary btn-sm" disabled>表をコピー</button>
+            <div class="results-actions table-actions">
+              <button type="button" id="btn-copy-records-table" class="btn btn-primary btn-sm" disabled>全件コピー</button>
+              <button type="button" id="btn-clear-records-selection" class="btn btn-secondary btn-sm" disabled>選択解除</button>
             </div>
           </div>
+
+          <div id="records-selection-bar" class="selection-status-bar hidden" aria-live="polite"></div>
 
           <div id="table-feedback" class="copy-feedback hidden" role="status" aria-live="polite"></div>
 
@@ -299,21 +302,34 @@
             「スキャン」タブからコードを読み取るか、手入力で追加してください。
           </p>
 
+          <p id="records-selection-hint" class="table-selection-hint hidden">
+            ヒント: マスを2回タップで範囲選択（見出しなし）／列見出しタップで列全体（見出し付）／左のチェックで行選択。PCはドラッグ・Shift+クリックも可。
+          </p>
+
           <div id="records-table-wrapper" class="table-wrapper hidden">
             <table id="records-table" class="data-table">
               <thead>
                 <tr>
-                  <th scope="col">日時</th>
-                  <th scope="col">コード</th>
-                  <th scope="col">形式</th>
-                  <th scope="col" class="col-num">重複回数</th>
+                  <th scope="col" class="col-select">
+                    <input
+                      type="checkbox"
+                      id="records-select-all"
+                      class="table-checkbox"
+                      aria-label="一覧表のすべての行を選択"
+                      disabled
+                    >
+                  </th>
+                  <th scope="col" class="col-selectable" data-col="0" tabindex="0" title="タップでこの列全体を選択">日時</th>
+                  <th scope="col" class="col-selectable" data-col="1" tabindex="0" title="タップでこの列全体を選択">コード</th>
+                  <th scope="col" class="col-selectable" data-col="2" tabindex="0" title="タップでこの列全体を選択">形式</th>
+                  <th scope="col" class="col-num col-selectable" data-col="3" tabindex="0" title="タップでこの列全体を選択">重複回数</th>
                   <th scope="col" class="col-action">操作</th>
                 </tr>
               </thead>
               <tbody id="records-table-body"></tbody>
             </table>
           </div>
-          <p class="table-note">※ スキャン順（古い→新しい）で表示します。「表をコピー」で Excel や Google スプレッドシートに貼り付けできるタブ区切り（TSV）形式でコピーします。</p>
+          <p class="table-note">※ スキャン順（古い→新しい）で表示します。コピーは「セル範囲選択 → チェック行 → 全件」の優先順位でタブ区切り（TSV）コピーします（チェック列・操作列は除外）。</p>
         </section>
       </div>
 
@@ -325,11 +341,14 @@
               <h2 id="mac-heading" class="card-title">MACアドレス一覧</h2>
               <span id="mac-count" class="results-count">0件</span>
             </div>
-            <div class="results-actions">
-              <button type="button" id="btn-copy-mac-table" class="btn btn-primary btn-sm" disabled>表をコピー</button>
-              <button type="button" id="btn-export-mac-csv" class="btn btn-success btn-sm" disabled>CSVダウンロード</button>
+            <div class="results-actions table-actions">
+              <button type="button" id="btn-copy-mac-table" class="btn btn-primary btn-sm" disabled>全件コピー</button>
+              <button type="button" id="btn-clear-mac-selection" class="btn btn-secondary btn-sm" disabled>選択解除</button>
+              <button type="button" id="btn-export-mac-csv" class="btn btn-success btn-sm" disabled>全件CSVダウンロード</button>
             </div>
           </div>
+
+          <div id="mac-selection-bar" class="selection-status-bar hidden" aria-live="polite"></div>
 
           <div id="mac-feedback" class="copy-feedback hidden" role="status" aria-live="polite"></div>
 
@@ -338,22 +357,35 @@
             「スキャン」タブで MAC アドレスを含むバーコード・QRコードを読み取ると自動で抽出されます。
           </p>
 
+          <p id="mac-selection-hint" class="table-selection-hint hidden">
+            ヒント: マスを2回タップで範囲選択（見出しなし）／列見出しタップで列全体（見出し付）／左のチェックで行選択。PCはドラッグ・Shift+クリックも可。
+          </p>
+
           <div id="mac-table-wrapper" class="table-wrapper hidden">
             <table id="mac-table" class="data-table">
               <thead>
                 <tr>
-                  <th scope="col">MACアドレス</th>
-                  <th scope="col">元の値</th>
-                  <th scope="col">形式</th>
-                  <th scope="col">日時</th>
-                  <th scope="col" class="col-num">回数</th>
+                  <th scope="col" class="col-select">
+                    <input
+                      type="checkbox"
+                      id="mac-select-all"
+                      class="table-checkbox"
+                      aria-label="MACアドレス一覧のすべての行を選択"
+                      disabled
+                    >
+                  </th>
+                  <th scope="col" class="col-selectable" data-col="0" tabindex="0" title="タップでこの列全体を選択">MACアドレス</th>
+                  <th scope="col" class="col-selectable" data-col="1" tabindex="0" title="タップでこの列全体を選択">元の値</th>
+                  <th scope="col" class="col-selectable" data-col="2" tabindex="0" title="タップでこの列全体を選択">形式</th>
+                  <th scope="col" class="col-selectable" data-col="3" tabindex="0" title="タップでこの列全体を選択">日時</th>
+                  <th scope="col" class="col-num col-selectable" data-col="4" tabindex="0" title="タップでこの列全体を選択">回数</th>
                   <th scope="col" class="col-action">操作</th>
                 </tr>
               </thead>
               <tbody id="mac-table-body"></tbody>
             </table>
           </div>
-          <p class="table-note">※ コロン・ハイフン・Ciscoドット・12桁16進（埋め込み含む）を自動検出し、AA:BB:CC:DD:EE:FF 形式で重複排除します（初出順）。行の削除はその MAC アドレスを持つ元レコードをすべて削除します。</p>
+          <p class="table-note">※ コロン・ハイフン・Ciscoドット・12桁16進（埋め込み含む）を自動検出し、AA:BB:CC:DD:EE:FF 形式で重複排除します（初出順）。コピーは選択優先（セル範囲 → チェック行 → 全件）、「全件CSVダウンロード」は選択に関わらず全件を出力します。行の削除はその MAC アドレスを持つ元レコードをすべて削除します。</p>
         </section>
       </div>
     </main>
@@ -365,6 +397,6 @@
   </div>
 
   <script src="./vendor/html5-qrcode.min.js"></script>
-  <script src="./app.js?v=7"></script>
+  <script src="./app.js?v=8"></script>
 </body>
 </html>
