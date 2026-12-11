@@ -288,6 +288,8 @@
   let nativeImageBitmapErrors = 0;
   let nativeDetectTimer = null;
   let nativeDetectInFlight = false;
+  let nativeDetectStepSeq = 0;
+  let nativeDetectInFlightToken = 0;
   let nativeConsecutiveErrors = 0;
   let nativeHasSucceeded = false;
   let nativeCycleIndex = 0;
@@ -354,6 +356,7 @@
   let flashTimer = null;
   let highlightRecordId = null;
   let audioCtx = null;
+  let idCounter = 0;
 
   // ---------------------------------------------------------------------------
   // ユーティリティ
@@ -394,14 +397,24 @@
   }
 
   function generateId() {
-    return Date.now().toString(36) + "-" + Math.random().toString(36).slice(2, 8);
+    idCounter += 1;
+    return (
+      Date.now().toString(36) +
+      "-" +
+      idCounter.toString(36) +
+      "-" +
+      Math.random().toString(36).slice(2, 8)
+    );
   }
 
   function getFormatLabel(formatCode) {
     if (!formatCode) {
       return FORMAT_LABELS.UNKNOWN;
     }
-    return FORMAT_LABELS[formatCode] || String(formatCode);
+    const key = String(formatCode);
+    return Object.prototype.hasOwnProperty.call(FORMAT_LABELS, key)
+      ? FORMAT_LABELS[key]
+      : key;
   }
 
   function mapBarcodeDetectorFormat(rawFormat) {
@@ -409,7 +422,9 @@
       return "UNKNOWN";
     }
     const key = String(rawFormat).toLowerCase();
-    return BARCODE_DETECTOR_FORMAT_MAP[key] || String(rawFormat).toUpperCase();
+    return Object.prototype.hasOwnProperty.call(BARCODE_DETECTOR_FORMAT_MAP, key)
+      ? BARCODE_DETECTOR_FORMAT_MAP[key]
+      : String(rawFormat).toUpperCase();
   }
 
   function extractFormatName(decodedResult) {
@@ -431,42 +446,59 @@
   // 永続化 (localStorage)
   // ---------------------------------------------------------------------------
 
+  function sanitizeStoredRecords(parsed) {
+    if (!Array.isArray(parsed)) {
+      return [];
+    }
+    const seenIds = new Set();
+    return parsed
+      .filter(function (item) {
+        return (
+          item &&
+          typeof item === "object" &&
+          typeof item.code === "string" &&
+          item.code.trim() !== ""
+        );
+      })
+      .map(function (item) {
+        let id =
+          typeof item.id === "string" && item.id.trim() !== ""
+            ? item.id
+            : generateId();
+        while (seenIds.has(id)) {
+          id = generateId();
+        }
+        seenIds.add(id);
+
+        const dupCount =
+          typeof item.duplicateCount === "number" &&
+          Number.isFinite(item.duplicateCount) &&
+          item.duplicateCount > 0
+            ? Math.floor(item.duplicateCount)
+            : 0;
+
+        return {
+          id: id,
+          code: item.code,
+          format: typeof item.format === "string" && item.format ? item.format : "UNKNOWN",
+          timestamp:
+            typeof item.timestamp === "string" && item.timestamp
+              ? item.timestamp
+              : formatTimestamp(new Date()),
+          duplicateCount: dupCount,
+          lastDuplicateAt:
+            typeof item.lastDuplicateAt === "string" ? item.lastDuplicateAt : null,
+        };
+      });
+  }
+
   function loadRecords() {
     try {
       const raw = window.localStorage.getItem(STORAGE_KEY);
       if (!raw) {
         return [];
       }
-      const parsed = JSON.parse(raw);
-      if (!Array.isArray(parsed)) {
-        return [];
-      }
-      return parsed
-        .filter(function (item) {
-          return (
-            item &&
-            typeof item === "object" &&
-            typeof item.code === "string" &&
-            item.code.trim() !== ""
-          );
-        })
-        .map(function (item) {
-          return {
-            id: typeof item.id === "string" && item.id ? item.id : generateId(),
-            code: item.code,
-            format: typeof item.format === "string" && item.format ? item.format : "UNKNOWN",
-            timestamp:
-              typeof item.timestamp === "string" && item.timestamp
-                ? item.timestamp
-                : formatTimestamp(new Date()),
-            duplicateCount:
-              typeof item.duplicateCount === "number" && item.duplicateCount > 0
-                ? item.duplicateCount
-                : 0,
-            lastDuplicateAt:
-              typeof item.lastDuplicateAt === "string" ? item.lastDuplicateAt : null,
-          };
-        });
+      return sanitizeStoredRecords(JSON.parse(raw));
     } catch (_err) {
       return [];
     }
@@ -517,7 +549,10 @@
         audioCtx = new AudioContextClass();
       }
       if (audioCtx.state === "suspended") {
-        audioCtx.resume().catch(function () {});
+        const resumePromise = audioCtx.resume();
+        if (resumePromise && typeof resumePromise.catch === "function") {
+          resumePromise.catch(function () {});
+        }
       }
       return audioCtx;
     } catch (_err) {
@@ -1481,6 +1516,10 @@
       elements.btnStop.disabled = true;
     }
 
+    if (elements.cameraSelect) {
+      elements.cameraSelect.disabled = state === "starting";
+    }
+
     syncDetectionPolling();
     if (state === "active") {
       scheduleOverlaySync();
@@ -1600,6 +1639,9 @@
   }
 
   function handleShutterCapture() {
+    if (scanMode !== SCAN_MODES.SHUTTER) {
+      return;
+    }
     ensureAudioContext();
 
     // 赤枠で現在ハイライトされているコード（単一ソース）をそのまま登録する
@@ -1617,6 +1659,7 @@
   // ---------------------------------------------------------------------------
 
   function setActiveTab(nextTab, options) {
+    cancelActiveMouseCellDrag();
     let target = TABS.SCAN;
     if (nextTab === TABS.TABLE) {
       target = TABS.TABLE;
@@ -1701,6 +1744,37 @@
     );
   }
 
+  function getContiguousAlnumBefore(str, exclusiveEndIndex) {
+    let pos = exclusiveEndIndex - 1;
+    while (pos >= 0 && isAsciiAlnum(str.charAt(pos))) {
+      pos -= 1;
+    }
+    return str.slice(pos + 1, exclusiveEndIndex);
+  }
+
+  function getContiguousAlnumAfter(str, startIndex) {
+    let pos = startIndex;
+    while (pos < str.length && isAsciiAlnum(str.charAt(pos))) {
+      pos += 1;
+    }
+    return str.slice(startIndex, pos);
+  }
+
+  function isUuidTailAt(str, start) {
+    // 標準 UUID (8-4-4-4-12) の末尾12桁16進ノード部を裸のMACとして誤検出しない
+    if (start < 24) {
+      return false;
+    }
+    const uuidStart = start - 24;
+    if (uuidStart > 0 && isAsciiAlnum(str.charAt(uuidStart - 1))) {
+      return false;
+    }
+    const prefix = str.slice(uuidStart, start);
+    return /^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-$/.test(
+      prefix
+    );
+  }
+
   function findBoundedPatternMatch(str, regex, options) {
     regex.lastIndex = 0;
     let match;
@@ -1713,32 +1787,33 @@
       // lookbehind を使わずに前後境界を確認（英数字の途中や13桁以上の16進列の一部を除外）
       let valid = !isAsciiAlnum(prevChar) && !isAsciiAlnum(nextChar);
 
-      if (valid && options && options.separator && options.groupLen) {
+      if (valid && options && options.separator) {
         const sep = options.separator;
-        const gLen = options.groupLen;
-        // 同一区切りでさらに16進グループが連続する文字列（例: 7オクテット・EUI-64）を除外
-        if (prevChar === sep && start >= gLen + 1) {
-          const beforeGroup = str.slice(start - 1 - gLen, start - 1);
-          const charBeforeGroup =
-            start - 1 - gLen > 0 ? str.charAt(start - 2 - gLen) : "";
-          if (
-            !isAsciiAlnum(charBeforeGroup) &&
-            /^[0-9A-Fa-f]+$/.test(beforeGroup)
-          ) {
+        // 同一区切りでさらに16進グループや IPv6 の "::" が連続する文字列（7オクテット・EUI-64・IPv6 等）を除外
+        if (prevChar === sep) {
+          if (sep === ":" && start >= 2 && str.charAt(start - 2) === ":") {
             valid = false;
+          } else {
+            const beforeToken = getContiguousAlnumBefore(str, start - 1);
+            if (beforeToken.length > 0 && /^[0-9A-Fa-f]+$/.test(beforeToken)) {
+              valid = false;
+            }
           }
         }
-        if (valid && nextChar === sep && end + 1 + gLen <= str.length) {
-          const afterGroup = str.slice(end + 1, end + 1 + gLen);
-          const charAfterGroup =
-            end + 1 + gLen < str.length ? str.charAt(end + 1 + gLen) : "";
-          if (
-            !isAsciiAlnum(charAfterGroup) &&
-            /^[0-9A-Fa-f]+$/.test(afterGroup)
-          ) {
+        if (valid && nextChar === sep) {
+          if (sep === ":" && end + 1 < str.length && str.charAt(end + 1) === ":") {
             valid = false;
+          } else {
+            const afterToken = getContiguousAlnumAfter(str, end + 1);
+            if (afterToken.length > 0 && /^[0-9A-Fa-f]+$/.test(afterToken)) {
+              valid = false;
+            }
           }
         }
+      }
+
+      if (valid && options && options.excludeUuidTail && isUuidTailAt(str, start)) {
+        valid = false;
       }
 
       if (valid) {
@@ -1758,7 +1833,7 @@
     const colonMatch = findBoundedPatternMatch(
       value,
       /(?:[0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}/g,
-      { separator: ":", groupLen: 2 }
+      { separator: ":" }
     );
     if (colonMatch) {
       return formatNormalizedMac(colonMatch.replace(/:/g, ""));
@@ -1768,7 +1843,7 @@
     const hyphenMatch = findBoundedPatternMatch(
       value,
       /(?:[0-9A-Fa-f]{2}-){5}[0-9A-Fa-f]{2}/g,
-      { separator: "-", groupLen: 2 }
+      { separator: "-" }
     );
     if (hyphenMatch) {
       return formatNormalizedMac(hyphenMatch.replace(/-/g, ""));
@@ -1778,14 +1853,16 @@
     const dotMatch = findBoundedPatternMatch(
       value,
       /(?:[0-9A-Fa-f]{4}\.){2}[0-9A-Fa-f]{4}/g,
-      { separator: ".", groupLen: 4 }
+      { separator: "." }
     );
     if (dotMatch) {
       return formatNormalizedMac(dotMatch.replace(/\./g, ""));
     }
 
     // 4. 裸の12桁16進 (A85BF7C6DC22)
-    const bareMatch = findBoundedPatternMatch(value, /[0-9A-Fa-f]{12}/g, null);
+    const bareMatch = findBoundedPatternMatch(value, /[0-9A-Fa-f]{12}/g, {
+      excludeUuidTail: true,
+    });
     if (bareMatch) {
       return formatNormalizedMac(bareMatch);
     }
@@ -3050,16 +3127,25 @@
     textarea.value = text;
     textarea.setAttribute("readonly", "");
     textarea.style.position = "fixed";
-    textarea.style.top = "-9999px";
-    textarea.style.left = "-9999px";
+    textarea.style.top = "0";
+    textarea.style.left = "0";
+    textarea.style.width = "1px";
+    textarea.style.height = "1px";
+    textarea.style.padding = "0";
+    textarea.style.border = "0";
     textarea.style.opacity = "0";
+    textarea.style.fontSize = "16px";
     document.body.appendChild(textarea);
 
     const selection = document.getSelection ? document.getSelection() : null;
     const prevRange =
       selection && selection.rangeCount > 0 ? selection.getRangeAt(0) : null;
 
-    textarea.focus();
+    try {
+      textarea.focus({ preventScroll: true });
+    } catch (_focusErr) {
+      textarea.focus();
+    }
     textarea.select();
     try {
       textarea.setSelectionRange(0, textarea.value.length);
@@ -3451,9 +3537,10 @@
     link.click();
     document.body.removeChild(link);
 
+    // iOS Safari ではダウンロード確認ダイアログ表示中に失効しないよう長めに保持してから解放する
     setTimeout(function () {
       URL.revokeObjectURL(url);
-    }, 1000);
+    }, 60000);
   }
 
   function exportCsv() {
@@ -3759,6 +3846,12 @@
             audio: false,
             video: { deviceId: { exact: fallbackCam.id } },
           });
+          if (typeof sessionId === "number" && sessionId !== scanSessionId) {
+            stream.getTracks().forEach(function (t) {
+              t.stop();
+            });
+            return null;
+          }
           selectedCameraId = fallbackCam.id;
           return stream;
         }
@@ -3780,6 +3873,12 @@
         audio: false,
         video: true,
       });
+      if (typeof sessionId === "number" && sessionId !== scanSessionId) {
+        stream.getTracks().forEach(function (t) {
+          t.stop();
+        });
+        return null;
+      }
       if (selectedCameraId) {
         selectedCameraId = "";
       }
@@ -3961,6 +4060,7 @@
       return;
     }
 
+    const sessionId = scanSessionId;
     const nextState = !torchEnabled;
     markUserControlActivity();
     torchBusy = true;
@@ -3968,16 +4068,24 @@
 
     try {
       await track.applyConstraints({ advanced: [{ torch: nextState }] });
+      if (sessionId !== scanSessionId || !isScanning) {
+        return;
+      }
       torchEnabled = nextState;
     } catch (_err) {
+      if (sessionId !== scanSessionId || !isScanning) {
+        return;
+      }
       showScanFeedback(
         "info",
         "ライトを切り替えられませんでした",
         "この端末またはカメラではライト制御が制限されている可能性があります。"
       );
     } finally {
-      torchBusy = false;
-      updateTorchUi();
+      if (sessionId === scanSessionId) {
+        torchBusy = false;
+        updateTorchUi();
+      }
     }
   }
 
@@ -4151,32 +4259,38 @@
           if (sessionId !== scanSessionId || !isScanning) {
             return;
           }
-          zoomValue = target;
           zoomLastAppliedValue = target;
-          updateZoomUi();
+          if (zoomPendingValue === null) {
+            zoomValue = target;
+            updateZoomUi();
+          }
         } catch (_err) {
           if (sessionId !== scanSessionId || !isScanning) {
             return;
           }
-          // 適用に失敗した場合は現在のトラック設定へ戻す
-          try {
-            const settings =
-              typeof track.getSettings === "function" ? track.getSettings() : null;
-            if (
-              settings &&
-              typeof settings.zoom === "number" &&
-              Number.isFinite(settings.zoom)
-            ) {
-              zoomValue = clampAndSnapZoom(settings.zoom);
+          // 新たな操作値が待機していない場合のみ、現在のトラック設定へ戻す
+          if (zoomPendingValue === null) {
+            try {
+              const settings =
+                typeof track.getSettings === "function" ? track.getSettings() : null;
+              if (
+                settings &&
+                typeof settings.zoom === "number" &&
+                Number.isFinite(settings.zoom)
+              ) {
+                zoomValue = clampAndSnapZoom(settings.zoom);
+              }
+            } catch (_ignore) {
+              // 無視
             }
-          } catch (_ignore) {
-            // 無視
+            updateZoomUi();
           }
-          updateZoomUi();
         }
       }
     } finally {
-      zoomApplyInFlight = false;
+      if (sessionId === scanSessionId) {
+        zoomApplyInFlight = false;
+      }
     }
   }
 
@@ -4286,6 +4400,7 @@
     }
     const wasInFlight = nativeDetectInFlight;
     nativeDetectInFlight = false;
+    nativeDetectInFlightToken = 0;
     nativeConsecutiveErrors = 0;
     nativeHasSucceeded = false;
     nativeUseCanvasSource = false;
@@ -4495,6 +4610,7 @@
         code: winner.code,
         format: winner.format,
         detectedAt: nowMs,
+        detectedPerfMs: getNowPerfMs(),
         coordSpace: "video",
         sourcePoints: winner.sourcePoints,
         sourceWidth: sourceWidth,
@@ -5303,6 +5419,16 @@
       return;
     }
 
+    // より新しいフレームで既にターゲット検出済みなら、BD スナップショット TTL 経過後でも古い ZXing 結果で上書きしない
+    if (
+      activeTargetDetection &&
+      typeof activeTargetDetection.detectedPerfMs === "number" &&
+      activeTargetDetection.detectedPerfMs > meta.sentPerfMs &&
+      nowMs - activeTargetDetection.detectedAt <= DETECTION_HOLD_MS
+    ) {
+      return;
+    }
+
     if (scanStats && data.matchedAngle !== null && data.matchedAngle !== undefined) {
       scanStats.zxingHits += 1;
       const angleKey = String(data.matchedAngle);
@@ -5426,9 +5552,22 @@
       zxingInFlightMeta = null;
       zxingConsecutiveErrors = 0;
 
-      worker.onmessage = handleZxingWorkerMessage;
-      worker.onerror = handleZxingWorkerError;
+      worker.onmessage = function (event) {
+        if (worker !== zxingWorker) {
+          return;
+        }
+        handleZxingWorkerMessage(event);
+      };
+      worker.onerror = function (err) {
+        if (worker !== zxingWorker) {
+          return;
+        }
+        handleZxingWorkerError(err);
+      };
       worker.onmessageerror = function () {
+        if (worker !== zxingWorker) {
+          return;
+        }
         clearZxingWatchdog();
         zxingWorkerBusy = false;
         zxingInFlightMeta = null;
@@ -5735,7 +5874,10 @@
       return;
     }
 
+    nativeDetectStepSeq += 1;
+    const stepToken = nativeDetectStepSeq;
     nativeDetectInFlight = true;
+    nativeDetectInFlightToken = stepToken;
     const stepStartMs = getNowPerfMs();
     if (nativeLastStepStartMs > 0 && scanStats) {
       recordPassStat(scanStats.passes.interval, stepStartMs - nativeLastStepStartMs);
@@ -5794,15 +5936,17 @@
             willReadFrequently: true,
           });
         }
-        if (
-          nativeOffscreenCanvas.width !== sourceW ||
-          nativeOffscreenCanvas.height !== sourceH
-        ) {
-          nativeOffscreenCanvas.width = sourceW;
-          nativeOffscreenCanvas.height = sourceH;
+        if (nativeOffscreenCtx) {
+          if (
+            nativeOffscreenCanvas.width !== sourceW ||
+            nativeOffscreenCanvas.height !== sourceH
+          ) {
+            nativeOffscreenCanvas.width = sourceW;
+            nativeOffscreenCanvas.height = sourceH;
+          }
+          nativeOffscreenCtx.drawImage(video, 0, 0, sourceW, sourceH);
+          detectInput = nativeOffscreenCanvas;
         }
-        nativeOffscreenCtx.drawImage(video, 0, 0, sourceW, sourceH);
-        detectInput = nativeOffscreenCanvas;
         syncWorkMs += getNowPerfMs() - tFullCopy0;
       }
 
@@ -5952,7 +6096,10 @@
         nativeConsecutiveErrors += 1;
         if (!nativeHasSucceeded && nativeConsecutiveErrors >= 5) {
           // 実行時に BarcodeDetector が継続失敗する場合は html5-qrcode へ安全にフォールバック
-          nativeDetectInFlight = false;
+          if (nativeDetectInFlightToken === stepToken) {
+            nativeDetectInFlight = false;
+            nativeDetectInFlightToken = 0;
+          }
           fallbackFromNativeToHtml5Qrcode(sessionId);
           return;
         }
@@ -6063,7 +6210,10 @@
       }
       nativeConsecutiveErrors += 1;
       if (!nativeHasSucceeded && nativeConsecutiveErrors >= 5) {
-        nativeDetectInFlight = false;
+        if (nativeDetectInFlightToken === stepToken) {
+          nativeDetectInFlight = false;
+          nativeDetectInFlightToken = 0;
+        }
         fallbackFromNativeToHtml5Qrcode(sessionId);
         return;
       }
@@ -6071,8 +6221,11 @@
       if (preparedEnhanced && preparedEnhanced.isBitmap) {
         closeImageBitmapSafe(preparedEnhanced.input);
       }
-      nativeDetectInFlight = false;
-      if (sessionId !== scanSessionId || !isScanning) {
+      if (nativeDetectInFlightToken === stepToken) {
+        nativeDetectInFlight = false;
+        nativeDetectInFlightToken = 0;
+      }
+      if (!isScanning && activeBackend !== "native") {
         releaseNativeCanvasBuffers();
       }
     }
@@ -6122,22 +6275,30 @@
     activeTargetDetection = null;
     secondaryDetections = [];
     clearOverlayCanvas();
+    updateCameraUiState("starting");
 
     try {
       await startHtml5QrcodeScanner(nextSession);
     } catch (err) {
+      if (nextSession !== scanSessionId) {
+        return;
+      }
       isScanning = false;
       activeBackend = null;
       updateCameraUiState("idle");
       const described = describeCameraError(err);
       showError(described.title, described.message);
     } finally {
-      isTransitioning = false;
-      if (isScanning) {
-        syncOverlayLayout();
-        syncTorchCapability();
-        syncZoomCapability();
-        updateShutterUi();
+      if (nextSession === scanSessionId) {
+        isTransitioning = false;
+        if (isScanning) {
+          syncOverlayLayout();
+          syncTorchCapability();
+          syncZoomCapability();
+          updateShutterUi();
+        } else {
+          updateCameraUiState("idle");
+        }
       }
     }
   }
@@ -6226,9 +6387,11 @@
 
   function getScannerInstance() {
     if (!html5Qrcode) {
+      // ネイティブ BarcodeDetector 利用は startNativeScanner 側で完結しているため、
+      // html5-qrcode フォールバック経路では壊れた/一部形式欠落の BarcodeDetector を再使用せず ZXing を用いる
       html5Qrcode = new window.Html5Qrcode("reader", {
         formatsToSupport: getSupportedFormats(),
-        useBarCodeDetectorIfSupported: true,
+        useBarCodeDetectorIfSupported: false,
         verbose: false,
       });
     }
@@ -6358,7 +6521,7 @@
         return;
       }
 
-      const previousValue = selectedCameraId || elements.cameraSelect.value;
+      const previousValue = selectedCameraId;
       elements.cameraSelect.textContent = "";
 
       const autoOption = document.createElement("option");
@@ -6453,7 +6616,9 @@
             onHtml5QrcodeSuccess,
             onScanFailure
           );
-          selectedCameraId = fallbackCam.id;
+          if (sessionId === scanSessionId) {
+            selectedCameraId = fallbackCam.id;
+          }
           started = true;
         }
       } catch (fallbackErr) {
@@ -6478,7 +6643,7 @@
           onHtml5QrcodeSuccess,
           onScanFailure
         );
-        if (selectedCameraId) {
+        if (sessionId === scanSessionId && selectedCameraId) {
           selectedCameraId = "";
         }
         started = true;
@@ -6572,6 +6737,9 @@
         await startHtml5QrcodeScanner(currentSession);
       }
     } catch (err) {
+      if (currentSession !== scanSessionId) {
+        return;
+      }
       stopNativeStreamResources();
       resetTorchState();
       resetZoomState();
@@ -6583,14 +6751,40 @@
       const described = describeCameraError(err);
       showError(described.title, described.message);
     } finally {
-      isTransitioning = false;
-      if (isScanning) {
-        // isTransitioning 解除後にオーバーレイ・シャッター・トーチ・ズーム状態を最終同期
-        syncOverlayLayout();
-        syncTorchCapability();
-        syncZoomCapability();
-        updateShutterUi();
+      if (currentSession === scanSessionId) {
+        isTransitioning = false;
+        if (isScanning) {
+          // isTransitioning 解除後にオーバーレイ・シャッター・トーチ・ズーム状態を最終同期
+          syncOverlayLayout();
+          syncTorchCapability();
+          syncZoomCapability();
+          updateShutterUi();
+        } else if (cameraUiState !== "idle") {
+          updateCameraUiState("idle");
+        }
       }
+    }
+  }
+
+  function stopReaderVideoTracksBestEffort() {
+    try {
+      const video = elements.reader ? elements.reader.querySelector("video") : null;
+      if (
+        video &&
+        video.srcObject &&
+        typeof video.srcObject.getTracks === "function"
+      ) {
+        video.srcObject.getTracks().forEach(function (track) {
+          try {
+            track.stop();
+          } catch (_stopErr) {
+            // 無視
+          }
+        });
+        video.srcObject = null;
+      }
+    } catch (_err) {
+      // 無視
     }
   }
 
@@ -6601,6 +6795,7 @@
 
     isTransitioning = true;
     scanSessionId += 1;
+    const stopSession = scanSessionId;
     activeTargetDetection = null;
     secondaryDetections = [];
     stopDetectionPolling();
@@ -6610,6 +6805,9 @@
     clearOverlayCanvas();
     updateShutterUi();
     elements.btnStop.disabled = true;
+    if (elements.cameraSelect) {
+      elements.cameraSelect.disabled = true;
+    }
 
     const prevBackend = activeBackend;
     activeBackend = null;
@@ -6622,7 +6820,8 @@
         try {
           await html5Qrcode.stop();
         } catch (_err) {
-          // 停止時の軽微なエラーは無視してUIをリセット
+          // 停止失敗時もカメラトラックが残らないよう防御的に停止
+          stopReaderVideoTracksBestEffort();
         }
         try {
           html5Qrcode.clear();
@@ -6631,13 +6830,15 @@
         }
       }
     } finally {
-      isScanning = false;
-      isTransitioning = false;
-      activeTargetDetection = null;
-      secondaryDetections = [];
-      resetTorchState();
-      resetZoomState();
-      updateCameraUiState("idle");
+      if (stopSession === scanSessionId) {
+        isScanning = false;
+        isTransitioning = false;
+        activeTargetDetection = null;
+        secondaryDetections = [];
+        resetTorchState();
+        resetZoomState();
+        updateCameraUiState("idle");
+      }
     }
   }
 
@@ -6674,6 +6875,10 @@
 
   function handleGlobalMouseCellDragMove(event) {
     if (!activeMouseCellDrag || event.pointerId !== activeMouseCellDrag.pointerId) {
+      return;
+    }
+    if (typeof event.buttons === "number" && (event.buttons & 1) === 0) {
+      cancelActiveMouseCellDrag();
       return;
     }
     const ctx = getTableUiContext(activeMouseCellDrag.tableKey);
@@ -7063,9 +7268,16 @@
 
     elements.cameraSelect.addEventListener("change", async function () {
       selectedCameraId = elements.cameraSelect.value;
-      if (isScanning) {
+      if (isScanning && !isTransitioning) {
+        const expectedSessionAfterStop = scanSessionId + 1;
         await stopScanner();
-        await startScanner();
+        if (
+          scanSessionId === expectedSessionAfterStop &&
+          !isScanning &&
+          !isTransitioning
+        ) {
+          await startScanner();
+        }
       }
     });
 
@@ -7087,7 +7299,10 @@
     });
 
     elements.resultsList.addEventListener("click", function (event) {
-      const target = event.target.closest("[data-delete-id]");
+      const target =
+        event.target && typeof event.target.closest === "function"
+          ? event.target.closest("[data-delete-id]")
+          : null;
       if (!target) {
         return;
       }
@@ -7186,21 +7401,64 @@
 
     window.addEventListener("pagehide", function () {
       scanSessionId += 1;
+      const pagehideSession = scanSessionId;
       stopDetectionPolling();
       turnOffTorchBestEffort();
       resetTorchState();
       resetZoomState();
-      if (activeBackend === "native") {
+
+      const prevBackend = activeBackend;
+      const wasScanning = isScanning;
+      isScanning = false;
+      isTransitioning = false;
+      activeBackend = null;
+      activeTargetDetection = null;
+      secondaryDetections = [];
+
+      if (prevBackend === "native" || nativeStream || nativeVideoElement) {
         stopNativeStreamResources();
-      } else if (isScanning && html5Qrcode) {
+      }
+      if ((wasScanning || prevBackend === "html5-qrcode") && html5Qrcode) {
         disconnectVideoResizeObserver();
+        const scannerRef = html5Qrcode;
         try {
-          html5Qrcode.stop().catch(function () {});
+          const stopPromise = scannerRef.stop();
+          if (stopPromise && typeof stopPromise.then === "function") {
+            stopPromise
+              .then(function () {
+                if (pagehideSession !== scanSessionId) {
+                  return;
+                }
+                try {
+                  scannerRef.clear();
+                } catch (_clearErr) {
+                  // 無視
+                }
+              })
+              .catch(function () {
+                if (pagehideSession !== scanSessionId) {
+                  return;
+                }
+                stopReaderVideoTracksBestEffort();
+                try {
+                  scannerRef.clear();
+                } catch (_clearErr) {
+                  // 無視
+                }
+              });
+          }
         } catch (_err) {
-          // ページ離脱時のエラーは無視
+          stopReaderVideoTracksBestEffort();
+          try {
+            scannerRef.clear();
+          } catch (_clearErr) {
+            // 無視
+          }
         }
       }
       terminateZxingWorker();
+      clearOverlayCanvas();
+      updateCameraUiState("idle");
     });
   }
 
@@ -7208,6 +7466,9 @@
   window.__barcodeScannerTestHooks = {
     extractMacAddress: extractMacAddress,
     collectMacEntries: collectMacEntries,
+    sanitizeStoredRecords: sanitizeStoredRecords,
+    getFormatLabel: getFormatLabel,
+    mapBarcodeDetectorFormat: mapBarcodeDetectorFormat,
     buildRecordsTsv: buildRecordsTsv,
     buildMacTsv: buildMacTsv,
     buildMacCsv: buildMacCsv,
